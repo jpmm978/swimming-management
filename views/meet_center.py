@@ -40,6 +40,7 @@ from db.schema import (
 from integrations.meet_exporters import (
     export_hytek_sdif_results,
     export_meet_results_csv,
+    render_dual_meet_combined_scoresheet_html,
     render_meet_program_html,
     render_printable_results_html,
     render_swimmer_checkin_csv,
