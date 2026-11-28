@@ -938,14 +938,13 @@ def render_meet_center_view(
                 0,
             )
 
-            nav_ev_col, prev_btn_col, next_btn_col, top_heat_col = st.columns([2.2, 0.55, 0.55, 1.5])
+            nav_ev_col, prev_btn_col, next_btn_col, heat_info_col = st.columns([2.2, 0.55, 0.55, 1.5])
             with prev_btn_col:
                 st.markdown("<br>", unsafe_allow_html=True)
                 if st.button("◀ Prev", disabled=(current_ev_idx <= 0), key="live_prev_event_btn"):
                     prev_ev = MIAA_STANDARD_EVENTS[current_ev_idx - 1]
                     st.session_state["live_score_event"] = prev_ev
                     st.session_state["live_score_event_select"] = prev_ev
-                    st.session_state[f"live_heat_filter_{selected_meet.id}_{prev_ev.code}"] = "All Heats"
                     st.rerun()
             with next_btn_col:
                 st.markdown("<br>", unsafe_allow_html=True)
@@ -953,7 +952,6 @@ def render_meet_center_view(
                     next_ev = MIAA_STANDARD_EVENTS[current_ev_idx + 1]
                     st.session_state["live_score_event"] = next_ev
                     st.session_state["live_score_event_select"] = next_ev
-                    st.session_state[f"live_heat_filter_{selected_meet.id}_{next_ev.code}"] = "All Heats"
                     st.rerun()
 
             active_ev = nav_ev_col.selectbox(
@@ -976,26 +974,24 @@ def render_meet_center_view(
                 even_team_id=current_even_team.id if current_even_team else None,
             )
 
+            heat_one_rows = [r for r in ev_seeded_rows if int(r["heat"]) == 1]
+            other_heat_count = len([r for r in ev_seeded_rows if int(r["heat"]) != 1])
+
+            with heat_info_col:
+                st.markdown("<br>", unsafe_allow_html=True)
+                st.caption("**Heat 1 (Scoring Heat)**")
+
             if not ev_seeded_rows:
                 st.info("Add entries for this event in Tab 2 first.")
+            elif not heat_one_rows:
+                st.info("No entries are assigned to Heat 1 for this event.")
             else:
-                avail_heats = sorted({int(r["heat"]) for r in ev_seeded_rows})
-                heat_filter_choice = top_heat_col.selectbox(
-                    "Heat",
-                    options=["All Heats"] + [f"Heat {h}" for h in avail_heats],
-                    key=f"live_heat_filter_{selected_meet.id}_{active_ev.code}",
-                )
+                if other_heat_count > 0:
+                    st.caption(
+                        f"Displaying **Heat 1** scoring entries only ({other_heat_count} entry/entries in later heats hidden)."
+                    )
 
                 cand_by_id = {c.entry_id: c for c in candidates}
-                visible_rows = (
-                    ev_seeded_rows
-                    if heat_filter_choice == "All Heats"
-                    else [
-                        r
-                        for r in ev_seeded_rows
-                        if f"Heat {r['heat']}" == heat_filter_choice
-                    ]
-                )
 
                 saved_perfs: list[PerformanceInput] = []
                 for r in ev_seeded_rows:
@@ -1057,7 +1053,7 @@ def render_meet_center_view(
                     h_cols[9].caption("PTS")
 
                     form_inputs: dict[int, tuple[str, bool, bool]] = {}
-                    for r in visible_rows:
+                    for r in heat_one_rows:
                         eid = int(r["entry_id"])
                         c = cand_by_id.get(eid)
                         if not c:
@@ -1128,38 +1124,22 @@ def render_meet_center_view(
                                 st.caption(f"Lane {r['lane']} ({s.team_code} {s.athlete_name}): {s.decision_note}")
 
                     submitted_event = st.form_submit_button(
-                        "Calculate & Save Event Results",
+                        "Calculate & Save Heat 1 Results",
                         type="primary",
                         disabled=(active_user is None or selected_meet.is_locked),
                     )
 
                 if submitted_event and active_user and not selected_meet.is_locked:
                     batch_perfs: list[PerformanceInput] = []
-                    for r in ev_seeded_rows:
+                    for r in heat_one_rows:
                         eid = int(r["entry_id"])
                         c = cand_by_id.get(eid)
-                        if not c:
+                        if not c or eid not in form_inputs:
                             continue
-                        if eid in form_inputs:
-                            m_val, is_dq, is_scr = form_inputs[eid]
-                            st_val = "DQ" if is_dq else ("SCRATCH" if is_scr else "OK")
-                            d_pts = Decimal(m_val) if (active_ev.is_diving and m_val.strip()) else None
-                            t_ms = None if active_ev.is_diving else parse_time_to_ms(m_val)
-                        else:
-                            ex_res = db_results.get(eid)
-                            st_val = (
-                                "DQ"
-                                if (ex_res and ex_res.state == ResultState.DISQUALIFIED)
-                                else "SCRATCH"
-                                if (ex_res and ex_res.state == ResultState.SCRATCH)
-                                else "OK"
-                            )
-                            d_pts = (
-                                Decimal(str(ex_res.diving_score))
-                                if (ex_res and ex_res.diving_score is not None)
-                                else None
-                            )
-                            t_ms = ex_res.final_time_ms if ex_res else None
+                        m_val, is_dq, is_scr = form_inputs[eid]
+                        st_val = "DQ" if is_dq else ("SCRATCH" if is_scr else "OK")
+                        d_pts = Decimal(m_val) if (active_ev.is_diving and m_val.strip()) else None
+                        t_ms = None if active_ev.is_diving else parse_time_to_ms(m_val)
 
                         batch_perfs.append(
                             PerformanceInput(
@@ -1208,9 +1188,9 @@ def render_meet_center_view(
                                 diving_score=s.diving_score,
                                 place=s.place,
                                 points_awarded=s.points,
-                                revision_reason=s.decision_note or f"Saved event {active_ev.code}",
+                                revision_reason=s.decision_note or f"Saved Heat 1 for {active_ev.code}",
                             )
-                        st.success(f"Queued {len(scored_batch)} result(s) offline.")
+                        st.success(f"Queued {len(scored_batch)} Heat 1 result(s) offline.")
                         st.rerun()
                     else:
                         with repo.session() as session:
@@ -1270,7 +1250,7 @@ def render_meet_center_view(
                                         },
                                     )
                             session.commit()
-                        st.success(f"Saved {len(scored_batch)} result(s) for #{active_ev.event_number} · {active_ev.name}.")
+                        st.success(f"Saved {len(scored_batch)} Heat 1 result(s) for #{active_ev.event_number} · {active_ev.name}.")
                         st.rerun()
 
                 if active_user and not selected_meet.is_locked:
@@ -1278,7 +1258,7 @@ def render_meet_center_view(
                         jd_c1, jd_c2, jd_c3, jd_c4 = st.columns([2.2, 1.0, 1.0, 1.1])
                         jd_target_row = jd_c1.selectbox(
                             "Swimmer / Relay",
-                            options=ev_seeded_rows,
+                            options=heat_one_rows,
                             format_func=lambda r: (
                                 f"H{r['heat']} · L{r['lane']} — {r['team_code']} {r['athlete_name']}"
                             ),
@@ -1508,6 +1488,32 @@ def render_meet_center_view(
             boys_rows = [r for r in all_scored if EVENT_BY_CODE.get(r.event_code) and EVENT_BY_CODE[r.event_code].gender == "B"]
             girls_rows = [r for r in all_scored if EVENT_BY_CODE.get(r.event_code) and EVENT_BY_CODE[r.event_code].gender == "G"]
 
+            rep_seeding_mode = st.session_state.get(
+                f"seeding_mode_{selected_meet.id}", "Dual-Meet Odd / Even Lanes"
+            )
+            rep_odd_team = st.session_state.get(f"odd_lanes_team_{selected_meet.id}", selected_team)
+            rep_even_team = st.session_state.get(f"even_lanes_team_{selected_meet.id}", None)
+            rep_odd_id = rep_odd_team.id if rep_odd_team is not None else None
+            rep_even_id = rep_even_team.id if rep_even_team is not None else None
+
+            home_team_obj = rep_odd_team or selected_team or (teams[0] if teams else None)
+            away_team_obj = rep_even_team or next(
+                (t for t in teams if home_team_obj and t.id != home_team_obj.id), home_team_obj
+            )
+            home_code = home_team_obj.code if home_team_obj else "HOME"
+            home_name = home_team_obj.name if home_team_obj else "Home Team"
+            away_code = away_team_obj.code if away_team_obj else "AWAY"
+            away_name = away_team_obj.name if away_team_obj else "Visiting Team"
+
+            db_entry_attrs = {
+                e.id: {
+                    "heat_number": getattr(e, "heat_number", None),
+                    "lane_number": getattr(e, "lane_number", None),
+                    "is_exhibition": bool(e.is_exhibition),
+                }
+                for e in db_entries
+            }
+
             st.subheader("Official Score Sheets & Result Exports")
             d1, d2, d3, d4 = st.columns(4)
             d1.download_button(
@@ -1552,6 +1558,52 @@ def render_meet_center_view(
                 mime="text/csv",
             )
 
+            cs1, cs2 = st.columns(2)
+            cs1.download_button(
+                "Download Boys Combined Dual-Meet Score Sheet (1-Page HTML)",
+                data=render_dual_meet_combined_scoresheet_html(
+                    meet_name=selected_meet.name,
+                    meet_date=selected_meet.meet_date,
+                    gender_label="Boys",
+                    home_team_code=home_code,
+                    home_team_name=home_name,
+                    away_team_code=away_code,
+                    away_team_name=away_name,
+                    lane_count=selected_meet.lane_count,
+                    candidates=candidates,
+                    scored_rows=boys_rows,
+                    seeding_mode=rep_seeding_mode,
+                    odd_team_id=rep_odd_id,
+                    even_team_id=rep_even_id,
+                    heat_lane_overrides=heat_lane_overrides,
+                    db_entry_attrs=db_entry_attrs,
+                ),
+                file_name=f"meet_{selected_meet.id}_boys_combined_scoresheet.html",
+                mime="text/html",
+            )
+            cs2.download_button(
+                "Download Girls Combined Dual-Meet Score Sheet (1-Page HTML)",
+                data=render_dual_meet_combined_scoresheet_html(
+                    meet_name=selected_meet.name,
+                    meet_date=selected_meet.meet_date,
+                    gender_label="Girls",
+                    home_team_code=home_code,
+                    home_team_name=home_name,
+                    away_team_code=away_code,
+                    away_team_name=away_name,
+                    lane_count=selected_meet.lane_count,
+                    candidates=candidates,
+                    scored_rows=girls_rows,
+                    seeding_mode=rep_seeding_mode,
+                    odd_team_id=rep_odd_id,
+                    even_team_id=rep_even_id,
+                    heat_lane_overrides=heat_lane_overrides,
+                    db_entry_attrs=db_entry_attrs,
+                ),
+                file_name=f"meet_{selected_meet.id}_girls_combined_scoresheet.html",
+                mime="text/html",
+            )
+
             st.divider()
             st.subheader("Pre-Meet & Pool-Deck Sheets (Check-In, Heat Sheet & Timer Sheets)")
 
@@ -1572,24 +1624,8 @@ def render_meet_center_view(
                         }
                     )
 
-            db_entry_attrs = {
-                e.id: {
-                    "heat_number": getattr(e, "heat_number", None),
-                    "lane_number": getattr(e, "lane_number", None),
-                    "is_exhibition": bool(e.is_exhibition),
-                }
-                for e in db_entries
-            }
             athlete_grad_map = {a.id: a.grad_year for a in athletes}
             athlete_name_map = {a.id: f"{a.first_name} {a.last_name}" for a in athletes}
-
-            rep_seeding_mode = st.session_state.get(
-                f"seeding_mode_{selected_meet.id}", "Dual-Meet Odd / Even Lanes"
-            )
-            rep_odd_team = st.session_state.get(f"odd_lanes_team_{selected_meet.id}", selected_team)
-            rep_even_team = st.session_state.get(f"even_lanes_team_{selected_meet.id}", None)
-            rep_odd_id = rep_odd_team.id if rep_odd_team is not None else None
-            rep_even_id = rep_even_team.id if rep_even_team is not None else None
 
             rep_c1, rep_c2, rep_c3 = st.columns(3)
 
@@ -1698,61 +1734,6 @@ def render_meet_center_view(
                     st.success("Meet signed off and locked.")
                     st.rerun()
 
-            home_team_obj = rep_odd_team or selected_team or (teams[0] if teams else None)
-            away_team_obj = rep_even_team or next(
-                (t for t in teams if home_team_obj and t.id != home_team_obj.id), home_team_obj
-            )
-            home_code = home_team_obj.code if home_team_obj else "HOME"
-            home_name = home_team_obj.name if home_team_obj else "Home Team"
-            away_code = away_team_obj.code if away_team_obj else "AWAY"
-            away_name = away_team_obj.name if away_team_obj else "Visiting Team"
-
-            cs1, cs2 = st.columns(2)
-            cs1.download_button(
-                "Download Boys Combined Dual-Meet Score Sheet (1-Page HTML)",
-                data=render_dual_meet_combined_scoresheet_html(
-                    meet_name=selected_meet.name,
-                    meet_date=selected_meet.meet_date,
-                    gender_label="Boys",
-                    home_team_code=home_code,
-                    home_team_name=home_name,
-                    away_team_code=away_code,
-                    away_team_name=away_name,
-                    lane_count=selected_meet.lane_count,
-                    candidates=candidates,
-                    scored_rows=boys_rows,
-                    seeding_mode=rep_seeding_mode,
-                    odd_team_id=rep_odd_id,
-                    even_team_id=rep_even_id,
-                    heat_lane_overrides=heat_lane_overrides,
-                    db_entry_attrs=db_entry_attrs,
-                ),
-                file_name=f"meet_{selected_meet.id}_boys_combined_scoresheet.html",
-                mime="text/html",
-            )
-            cs2.download_button(
-                "Download Girls Combined Dual-Meet Score Sheet (1-Page HTML)",
-                data=render_dual_meet_combined_scoresheet_html(
-                    meet_name=selected_meet.name,
-                    meet_date=selected_meet.meet_date,
-                    gender_label="Girls",
-                    home_team_code=home_code,
-                    home_team_name=home_name,
-                    away_team_code=away_code,
-                    away_team_name=away_name,
-                    lane_count=selected_meet.lane_count,
-                    candidates=candidates,
-                    scored_rows=girls_rows,
-                    seeding_mode=rep_seeding_mode,
-                    odd_team_id=rep_odd_id,
-                    even_team_id=rep_even_id,
-                    heat_lane_overrides=heat_lane_overrides,
-                    db_entry_attrs=db_entry_attrs,
-                ),
-                file_name=f"meet_{selected_meet.id}_girls_combined_scoresheet.html",
-                mime="text/html",
-            )
-    
     st.divider()
     with st.expander("Database Sync & Offline Outbox Status", expanded=False):
         is_online = render_deck_sync_bar(
