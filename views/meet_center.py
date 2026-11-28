@@ -143,15 +143,21 @@ def render_meet_center_view(
                 r.entry_id: r
                 for r in session.scalars(select(OfficialResult).where(OfficialResult.meet_id == selected_meet.id)).all()
             }
-            meet_audit_logs = list(
-                session.scalars(
-                    select(AuditLog)
-                    .where(
-                        AuditLog.action.in_(["meet.relay_squad_saved", "meet.result_decision_note"]),
-                        AuditLog.entity_type == "entry",
-                    )
-                    .order_by(AuditLog.id)
-                ).all()
+            entry_id_strs = [str(e.id) for e in db_entries]
+            meet_audit_logs = (
+                list(
+                    session.scalars(
+                        select(AuditLog)
+                        .where(
+                            AuditLog.action.in_(["meet.relay_squad_saved", "meet.result_decision_note"]),
+                            AuditLog.entity_type == "entry",
+                            AuditLog.entity_id.in_(entry_id_strs),
+                        )
+                        .order_by(AuditLog.id)
+                    ).all()
+                )
+                if entry_id_strs
+                else []
             )
 
         girls_scores: dict[str, Decimal] = {}
@@ -171,63 +177,6 @@ def render_meet_center_view(
                 girls_scores[t.code] = girls_scores.get(t.code, Decimal("0.00")) + pts
             elif spec and spec.gender == "B":
                 boys_scores[t.code] = boys_scores.get(t.code, Decimal("0.00")) + pts
-
-        live_ev_obj = st.session_state.get("live_score_event_select") or st.session_state.get("live_score_event")
-        if live_ev_obj is not None:
-            live_ev_entries = [e for e in db_entries if e.event_code == live_ev_obj.code]
-            if live_ev_entries:
-                jd_ov = st.session_state.get(f"jd_overrides_meet_{selected_meet.id}", {})
-                pl_ov = st.session_state.get(f"place_overrides_meet_{selected_meet.id}", {})
-                live_perfs: list[PerformanceInput] = []
-                for e in live_ev_entries:
-                    t = team_map.get(e.team_id)
-                    a = athlete_map.get(e.athlete_id) if e.athlete_id else None
-                    m_val = str(st.session_state.get(f"mark_{e.id}", "") or "")
-                    is_dq = bool(st.session_state.get(f"dq_{e.id}", False))
-                    is_scr = bool(st.session_state.get(f"scr_{e.id}", False))
-                    st_val = "DQ" if is_dq else ("SCRATCH" if is_scr else "OK")
-                    live_perfs.append(
-                        PerformanceInput(
-                            entry_id=e.id,
-                            team_id=e.team_id,
-                            team_code=t.code if t else "TEAM",
-                            event_code=e.event_code,
-                            athlete_name=f"{a.first_name} {a.last_name}" if a else f"Entry #{e.id}",
-                            is_relay=live_ev_obj.is_relay,
-                            is_exhibition=bool(e.is_exhibition),
-                            is_diving=live_ev_obj.is_diving,
-                            status=st_val,
-                            final_time_ms=None if live_ev_obj.is_diving else parse_time_to_ms(m_val),
-                            diving_score=(
-                                Decimal(m_val)
-                                if (live_ev_obj.is_diving and m_val.strip())
-                                else None
-                            ),
-                            jd_priority=jd_ov.get(e.id),
-                            place_override=pl_ov.get(e.id),
-                        )
-                    )
-                live_scored = score_event_performances(
-                    live_perfs,
-                    is_relay=live_ev_obj.is_relay,
-                    is_diving=live_ev_obj.is_diving,
-                )
-                saved_by_entry = {s.entry_id: s.points for s in live_scored}
-                for e in live_ev_entries:
-                    t = team_map.get(e.team_id)
-                    if not t:
-                        continue
-                    prev_pts = (
-                        Decimal(str(db_results[e.id].points_awarded or "0.00"))
-                        if e.id in db_results
-                        else Decimal("0.00")
-                    )
-                    new_pts = saved_by_entry.get(e.id, Decimal("0.00"))
-                    delta = new_pts - prev_pts
-                    if live_ev_obj.gender == "G":
-                        girls_scores[t.code] = girls_scores.get(t.code, Decimal("0.00")) + delta
-                    elif live_ev_obj.gender == "B":
-                        boys_scores[t.code] = boys_scores.get(t.code, Decimal("0.00")) + delta
 
         sb_girls, sb_boys = st.columns(2)
         with sb_girls:
@@ -1047,31 +996,21 @@ def render_meet_center_view(
                     ]
                 )
 
-                all_perf_inputs: list[PerformanceInput] = []
+                saved_perfs: list[PerformanceInput] = []
                 for r in ev_seeded_rows:
                     eid = int(r["entry_id"])
                     c = cand_by_id.get(eid)
                     if not c:
                         continue
-                    existing_res = db_results.get(eid)
-                    default_mark = (
-                        str(existing_res.diving_score)
-                        if (active_ev.is_diving and existing_res and existing_res.diving_score is not None)
-                        else format_time_ms(existing_res.final_time_ms)
-                        if (existing_res and existing_res.final_time_ms)
-                        else ""
+                    ex_res = db_results.get(eid)
+                    st_val = (
+                        "DQ"
+                        if (ex_res and ex_res.state == ResultState.DISQUALIFIED)
+                        else "SCRATCH"
+                        if (ex_res and ex_res.state == ResultState.SCRATCH)
+                        else "OK"
                     )
-                    default_dq = bool(existing_res and existing_res.state == ResultState.DISQUALIFIED)
-                    default_scr = bool(existing_res and existing_res.state == ResultState.SCRATCH)
-
-                    mark_val = str(st.session_state.get(f"mark_{eid}", default_mark) or "")
-                    is_dq = bool(st.session_state.get(f"dq_{eid}", default_dq))
-                    is_scr = bool(st.session_state.get(f"scr_{eid}", default_scr and not is_dq))
-                    status_val = "DQ" if is_dq else ("SCRATCH" if is_scr else "OK")
-
-                    diving_pts = Decimal(mark_val) if (active_ev.is_diving and mark_val.strip()) else None
-                    time_ms = None if active_ev.is_diving else parse_time_to_ms(mark_val)
-                    all_perf_inputs.append(
+                    saved_perfs.append(
                         PerformanceInput(
                             entry_id=eid,
                             team_id=c.team_id,
@@ -1081,101 +1020,257 @@ def render_meet_center_view(
                             is_relay=active_ev.is_relay,
                             is_exhibition=c.is_exhibition,
                             is_diving=active_ev.is_diving,
-                            status=status_val,
-                            final_time_ms=time_ms,
-                            diving_score=diving_pts,
+                            status=st_val,
+                            final_time_ms=ex_res.final_time_ms if ex_res else None,
+                            diving_score=(
+                                Decimal(str(ex_res.diving_score))
+                                if (ex_res and ex_res.diving_score is not None)
+                                else None
+                            ),
                             jd_priority=jd_overrides.get(eid),
-                            place_override=place_overrides.get(eid),
+                            place_override=(
+                                place_overrides.get(eid)
+                                if eid in place_overrides
+                                else (ex_res.place if ex_res else None)
+                            ),
                         )
                     )
-
-                scored_all = score_event_performances(
-                    all_perf_inputs, is_relay=active_ev.is_relay, is_diving=active_ev.is_diving
-                )
-                scored_by_id = {s.entry_id: s for s in scored_all}
-
-                h_cols = st.columns([0.55, 0.75, 2.35, 0.95, 1.25, 0.55, 0.65, 1.0, 0.65, 0.75])
-                h_cols[0].caption("LANE")
-                h_cols[1].caption("TEAM")
-                h_cols[2].caption("ATHLETE / RELAY")
-                h_cols[3].caption("SEED")
-                h_cols[4].caption("PTS" if active_ev.is_diving else "RESULT TIME")
-                h_cols[5].caption("DQ")
-                h_cols[6].caption("SCR")
-                h_cols[7].caption("OFFICIAL")
-                h_cols[8].caption("PLACE")
-                h_cols[9].caption("PTS")
-
-                for r in visible_rows:
-                    eid = int(r["entry_id"])
-                    c = cand_by_id.get(eid)
-                    if not c:
-                        continue
-                    existing_res = db_results.get(eid)
-                    default_mark = (
-                        str(existing_res.diving_score)
-                        if (active_ev.is_diving and existing_res and existing_res.diving_score is not None)
-                        else format_time_ms(existing_res.final_time_ms)
-                        if (existing_res and existing_res.final_time_ms)
-                        else ""
+                preview_scored = {
+                    s.entry_id: s
+                    for s in score_event_performances(
+                        saved_perfs, is_relay=active_ev.is_relay, is_diving=active_ev.is_diving
                     )
-                    default_dq = bool(existing_res and existing_res.state == ResultState.DISQUALIFIED)
-                    default_scr = bool(existing_res and existing_res.state == ResultState.SCRATCH)
+                }
 
-                    row_cols = st.columns([0.55, 0.75, 2.35, 0.95, 1.25, 0.55, 0.65, 1.0, 0.65, 0.75])
-                    row_cols[0].markdown(f"**{r['lane']}**")
-                    row_cols[1].markdown(f"`{c.team_code}`")
-                    exh_tag = " *(EXH)*" if c.is_exhibition else ""
-                    row_cols[2].markdown(f"{c.athlete_name}{exh_tag}")
-                    row_cols[3].caption(r["seed_time"])
+                with st.form(key=f"live_timing_form_{selected_meet.id}_{active_ev.code}"):
+                    h_cols = st.columns([0.55, 0.75, 2.35, 0.95, 1.25, 0.55, 0.65, 1.0, 0.65, 0.75])
+                    h_cols[0].caption("LANE")
+                    h_cols[1].caption("TEAM")
+                    h_cols[2].caption("ATHLETE / RELAY")
+                    h_cols[3].caption("SEED")
+                    h_cols[4].caption("PTS" if active_ev.is_diving else "RESULT TIME")
+                    h_cols[5].caption("DQ")
+                    h_cols[6].caption("SCR")
+                    h_cols[7].caption("OFFICIAL")
+                    h_cols[8].caption("PLACE")
+                    h_cols[9].caption("PTS")
 
-                    row_cols[4].text_input(
-                        "Time",
-                        value=default_mark,
-                        key=f"mark_{eid}",
-                        label_visibility="collapsed",
-                    )
-                    row_cols[5].checkbox(
-                        "DQ",
-                        value=default_dq,
-                        key=f"dq_{eid}",
-                        label_visibility="collapsed",
-                    )
-                    row_cols[6].checkbox(
-                        "SCR",
-                        value=default_scr and not is_dq,
-                        key=f"scr_{eid}",
-                        label_visibility="collapsed",
-                    )
+                    form_inputs: dict[int, tuple[str, bool, bool]] = {}
+                    for r in visible_rows:
+                        eid = int(r["entry_id"])
+                        c = cand_by_id.get(eid)
+                        if not c:
+                            continue
+                        existing_res = db_results.get(eid)
+                        default_mark = (
+                            str(existing_res.diving_score)
+                            if (active_ev.is_diving and existing_res and existing_res.diving_score is not None)
+                            else format_time_ms(existing_res.final_time_ms)
+                            if (existing_res and existing_res.final_time_ms)
+                            else ""
+                        )
+                        default_dq = bool(existing_res and existing_res.state == ResultState.DISQUALIFIED)
+                        default_scr = bool(existing_res and existing_res.state == ResultState.SCRATCH)
 
-                    s = scored_by_id.get(eid)
-                    if s is not None:
-                        if s.status == "DQ":
-                            off_str = "DQ"
-                            place_str = "DQ"
-                        elif s.status == "SCRATCH":
-                            off_str = "SCR"
-                            place_str = "-"
-                        else:
-                            off_str = (
-                                str(s.diving_score)
-                                if (active_ev.is_diving and s.diving_score is not None)
-                                else format_time_ms(s.final_time_ms)
-                                if s.final_time_ms
-                                else "-"
-                            )
-                            if s.is_exhibition:
-                                place_str = "EXH"
-                            elif s.place:
-                                place_str = f"{s.place} (JD)" if s.is_jd else str(s.place)
+                        row_cols = st.columns([0.55, 0.75, 2.35, 0.95, 1.25, 0.55, 0.65, 1.0, 0.65, 0.75])
+                        row_cols[0].markdown(f"**{r['lane']}**")
+                        row_cols[1].markdown(f"`{c.team_code}`")
+                        exh_tag = " *(EXH)*" if c.is_exhibition else ""
+                        row_cols[2].markdown(f"{c.athlete_name}{exh_tag}")
+                        row_cols[3].caption(r["seed_time"])
+
+                        m_in = row_cols[4].text_input(
+                            "Time",
+                            value=default_mark,
+                            key=f"form_mark_{selected_meet.id}_{eid}",
+                            label_visibility="collapsed",
+                        )
+                        dq_in = row_cols[5].checkbox(
+                            "DQ",
+                            value=default_dq,
+                            key=f"form_dq_{selected_meet.id}_{eid}",
+                            label_visibility="collapsed",
+                        )
+                        scr_in = row_cols[6].checkbox(
+                            "SCR",
+                            value=default_scr and not default_dq,
+                            key=f"form_scr_{selected_meet.id}_{eid}",
+                            label_visibility="collapsed",
+                        )
+                        form_inputs[eid] = (m_in, dq_in, scr_in)
+
+                        s = preview_scored.get(eid)
+                        if s is not None:
+                            if s.status == "DQ":
+                                off_str, place_str = "DQ", "DQ"
+                            elif s.status == "SCRATCH":
+                                off_str, place_str = "SCR", "-"
                             else:
-                                place_str = "-"
+                                off_str = (
+                                    str(s.diving_score)
+                                    if (active_ev.is_diving and s.diving_score is not None)
+                                    else format_time_ms(s.final_time_ms)
+                                    if s.final_time_ms
+                                    else "-"
+                                )
+                                place_str = (
+                                    "EXH"
+                                    if s.is_exhibition
+                                    else (f"{s.place} (JD)" if s.is_jd else str(s.place))
+                                    if s.place
+                                    else "-"
+                                )
+                            row_cols[7].markdown(f"**{off_str}**")
+                            row_cols[8].markdown(place_str)
+                            row_cols[9].markdown(f"**{s.points:.2f}**")
+                            if s.decision_note:
+                                st.caption(f"Lane {r['lane']} ({s.team_code} {s.athlete_name}): {s.decision_note}")
 
-                        row_cols[7].markdown(f"**{off_str}**")
-                        row_cols[8].markdown(place_str)
-                        row_cols[9].markdown(f"**{s.points:.2f}**")
-                        if s.decision_note:
-                            st.caption(f"Lane {r['lane']} ({s.team_code} {s.athlete_name}): {s.decision_note}")
+                    submitted_event = st.form_submit_button(
+                        "Calculate & Save Event Results",
+                        type="primary",
+                        disabled=(active_user is None or selected_meet.is_locked),
+                    )
+
+                if submitted_event and active_user and not selected_meet.is_locked:
+                    batch_perfs: list[PerformanceInput] = []
+                    for r in ev_seeded_rows:
+                        eid = int(r["entry_id"])
+                        c = cand_by_id.get(eid)
+                        if not c:
+                            continue
+                        if eid in form_inputs:
+                            m_val, is_dq, is_scr = form_inputs[eid]
+                            st_val = "DQ" if is_dq else ("SCRATCH" if is_scr else "OK")
+                            d_pts = Decimal(m_val) if (active_ev.is_diving and m_val.strip()) else None
+                            t_ms = None if active_ev.is_diving else parse_time_to_ms(m_val)
+                        else:
+                            ex_res = db_results.get(eid)
+                            st_val = (
+                                "DQ"
+                                if (ex_res and ex_res.state == ResultState.DISQUALIFIED)
+                                else "SCRATCH"
+                                if (ex_res and ex_res.state == ResultState.SCRATCH)
+                                else "OK"
+                            )
+                            d_pts = (
+                                Decimal(str(ex_res.diving_score))
+                                if (ex_res and ex_res.diving_score is not None)
+                                else None
+                            )
+                            t_ms = ex_res.final_time_ms if ex_res else None
+
+                        batch_perfs.append(
+                            PerformanceInput(
+                                entry_id=eid,
+                                team_id=c.team_id,
+                                team_code=c.team_code,
+                                event_code=active_ev.code,
+                                athlete_name=c.athlete_name,
+                                is_relay=active_ev.is_relay,
+                                is_exhibition=c.is_exhibition,
+                                is_diving=active_ev.is_diving,
+                                status=st_val,
+                                final_time_ms=t_ms,
+                                diving_score=d_pts,
+                                jd_priority=jd_overrides.get(eid),
+                                place_override=place_overrides.get(eid),
+                            )
+                        )
+
+                    scored_batch = score_event_performances(
+                        batch_perfs, is_relay=active_ev.is_relay, is_diving=active_ev.is_diving
+                    )
+
+                    force_offline = st.session_state.get("force_offline_deck_mode", False)
+                    if force_offline:
+                        for s in scored_batch:
+                            r_state = (
+                                ResultState.DISQUALIFIED
+                                if s.status == "DQ"
+                                else ResultState.SCRATCH
+                                if s.status == "SCRATCH"
+                                else ResultState.EXHIBITION
+                                if s.is_exhibition
+                                else ResultState.PRELIMINARY
+                            )
+                            save_scored_result_resilient(
+                                repo,
+                                active_outbox,
+                                force_offline=True,
+                                actor_user_id=active_user.id,
+                                meet_id=selected_meet.id,
+                                entry_id=s.entry_id,
+                                event_code=s.event_code,
+                                state=r_state,
+                                final_time_ms=s.final_time_ms,
+                                diving_score=s.diving_score,
+                                place=s.place,
+                                points_awarded=s.points,
+                                revision_reason=s.decision_note or f"Saved event {active_ev.code}",
+                            )
+                        st.success(f"Queued {len(scored_batch)} result(s) offline.")
+                        st.rerun()
+                    else:
+                        with repo.session() as session:
+                            existing_map = {
+                                r.entry_id: r
+                                for r in session.scalars(
+                                    select(OfficialResult).where(
+                                        OfficialResult.meet_id == selected_meet.id,
+                                        OfficialResult.event_code == active_ev.code,
+                                    )
+                                ).all()
+                            }
+                            for s in scored_batch:
+                                r_state = (
+                                    ResultState.DISQUALIFIED
+                                    if s.status == "DQ"
+                                    else ResultState.SCRATCH
+                                    if s.status == "SCRATCH"
+                                    else ResultState.EXHIBITION
+                                    if s.is_exhibition
+                                    else ResultState.PRELIMINARY
+                                )
+                                res_row = existing_map.get(s.entry_id)
+                                if res_row is None:
+                                    session.add(
+                                        OfficialResult(
+                                            meet_id=selected_meet.id,
+                                            entry_id=s.entry_id,
+                                            event_code=s.event_code,
+                                            state=r_state,
+                                            final_time_ms=s.final_time_ms,
+                                            diving_score=s.diving_score,
+                                            place=s.place,
+                                            points_awarded=s.points,
+                                        )
+                                    )
+                                else:
+                                    res_row.state = r_state
+                                    res_row.final_time_ms = s.final_time_ms
+                                    res_row.diving_score = s.diving_score
+                                    res_row.place = s.place
+                                    res_row.points_awarded = s.points
+
+                                if s.decision_note or s.is_jd:
+                                    repo.record_audit(
+                                        session,
+                                        action="meet.result_decision_note",
+                                        entity_type="entry",
+                                        entity_id=s.entry_id,
+                                        org_id=selected_meet.host_org_id,
+                                        actor_user_id=active_user.id,
+                                        details={
+                                            "meet_id": selected_meet.id,
+                                            "event_code": s.event_code,
+                                            "is_jd": s.is_jd,
+                                            "decision_note": s.decision_note,
+                                        },
+                                    )
+                            session.commit()
+                        st.success(f"Saved {len(scored_batch)} result(s) for #{active_ev.event_number} · {active_ev.name}.")
+                        st.rerun()
 
                 if active_user and not selected_meet.is_locked:
                     with st.expander("Judge's Decision (JD) & Place Override", expanded=False):
@@ -1224,61 +1319,6 @@ def render_meet_center_view(
                             st.success(f"Updated JD / place override for {jd_target_row['athlete_name']}.")
                             st.rerun()
 
-                if active_user and not selected_meet.is_locked and st.button("Save Event Results", type="primary"):
-                    saved_primary = 0
-                    queued_offline = 0
-                    for s in scored_all:
-                        r_state = (
-                            ResultState.DISQUALIFIED
-                            if s.status == "DQ"
-                            else ResultState.SCRATCH
-                            if s.status == "SCRATCH"
-                            else ResultState.EXHIBITION
-                            if s.is_exhibition
-                            else ResultState.PRELIMINARY
-                        )
-                        outcome = save_scored_result_resilient(
-                            repo,
-                            active_outbox,
-                            force_offline=st.session_state.get("force_offline_deck_mode", False),
-                            actor_user_id=active_user.id,
-                            meet_id=selected_meet.id,
-                            entry_id=s.entry_id,
-                            event_code=s.event_code,
-                            state=r_state,
-                            final_time_ms=s.final_time_ms,
-                            diving_score=s.diving_score,
-                            place=s.place,
-                            points_awarded=s.points,
-                            revision_reason=s.decision_note or f"Saved event {active_ev.code} from Meet Center",
-                        )
-                        if outcome == "saved_primary":
-                            saved_primary += 1
-                        else:
-                            queued_offline += 1
-
-                    with repo.session() as session:
-                        for s in scored_all:
-                            if s.decision_note or s.is_jd:
-                                repo.record_audit(
-                                    session,
-                                    action="meet.result_decision_note",
-                                    entity_type="entry",
-                                    entity_id=s.entry_id,
-                                    org_id=selected_meet.host_org_id,
-                                    actor_user_id=active_user.id,
-                                    details={
-                                        "meet_id": selected_meet.id,
-                                        "event_code": s.event_code,
-                                        "is_jd": s.is_jd,
-                                        "decision_note": s.decision_note,
-                                    },
-                                )
-                        session.commit()
-
-                    st.success(f"Saved directly: {saved_primary} · Queued offline: {queued_offline}.")
-                    st.rerun()
-
         with tab_officials:
             st.subheader("Officials Score Audit & Event-by-Event Breakdown")
             st.caption(
@@ -1313,7 +1353,7 @@ def render_meet_center_view(
             ]
 
             event_summary_rows: list[dict] = []
-            event_calc_details: list[tuple[Any, dict[str, Decimal], list[dict]]] = []
+            event_calc_details: list[tuple[object, dict[str, Decimal], list[dict]]] = []
 
             for ev in filtered_events:
                 ev_entries = [c for c in candidates if c.event_code == ev.code]
@@ -1322,7 +1362,6 @@ def render_meet_center_view(
 
                 for c in ev_entries:
                     res = db_results.get(c.entry_id)
-                    d_meta = decision_meta_by_entry.get(c.entry_id, {})
                     if res is not None:
                         has_any_result = True
                         status_val = "DQ" if res.state == ResultState.DISQUALIFIED else (
@@ -1332,12 +1371,9 @@ def render_meet_center_view(
                         div_score = Decimal(str(res.diving_score)) if res.diving_score is not None else None
                         saved_place = res.place
                     else:
-                        mark_val = str(st.session_state.get(f"mark_{c.entry_id}", "") or "")
-                        is_dq = bool(st.session_state.get(f"dq_{c.entry_id}", False))
-                        is_scr = bool(st.session_state.get(f"scr_{c.entry_id}", False))
-                        status_val = "DQ" if is_dq else ("SCRATCH" if is_scr else "OK")
-                        time_ms = None if ev.is_diving else parse_time_to_ms(mark_val)
-                        div_score = Decimal(mark_val) if (ev.is_diving and mark_val.strip()) else None
+                        status_val = "OK"
+                        time_ms = None
+                        div_score = None
                         saved_place = None
 
                     ev_perf_inputs.append(
@@ -1409,7 +1445,7 @@ def render_meet_center_view(
                         }
                     )
 
-                summary_row: dict[str, Any] = {
+                summary_row: dict[str, object] = {
                     "Event": f"#{ev.event_number} · {ev.name}",
                     "Category": "Girls" if ev.gender == "G" else "Boys",
                     "Status": "Recorded" if has_any_result else "Pending",
