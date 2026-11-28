@@ -697,3 +697,351 @@ def render_timer_sheets_html(
   {''.join(sections)}
 </body>
 </html>"""
+
+
+def render_dual_meet_combined_scoresheet_html(
+    *,
+    meet_name: str,
+    meet_date: date,
+    gender_label: str,
+    home_team_code: str,
+    home_team_name: str,
+    away_team_code: str,
+    away_team_name: str,
+    lane_count: int,
+    candidates: list[EntryCandidate],
+    scored_rows: list[ScoredPerformance],
+    seeding_mode: str = "Dual-Meet Odd / Even Lanes",
+    odd_team_id: Optional[int] = None,
+    even_team_id: Optional[int] = None,
+    heat_lane_overrides: Optional[dict[int, dict[str, int]]] = None,
+    db_entry_attrs: Optional[dict[int, dict[str, Any]]] = None,
+) -> str:
+    """Renders a 1-page side-by-side Dual Meet Official Score Sheet matching standard MIAA/NFHS deck sheets."""
+    target_gender = "B" if gender_label.lower().startswith("b") else "G"
+    meet_title_gender = "MENS DUAL MEET" if target_gender == "B" else "WOMENS DUAL MEET"
+
+    gender_events = [ev for ev in MIAA_STANDARD_EVENTS if ev.gender == target_gender]
+    scored_by_entry = {s.entry_id: s for s in scored_rows}
+    event_seeded = _build_seeded_event_map(
+        candidates=candidates,
+        lane_count=lane_count,
+        seeding_mode=seeding_mode,
+        odd_team_id=odd_team_id,
+        even_team_id=even_team_id,
+        heat_lane_overrides=heat_lane_overrides,
+        db_entry_attrs=db_entry_attrs,
+    )
+
+    odd_lanes = [ln for ln in range(1, lane_count + 1) if ln % 2 == 1]
+    even_lanes = [ln for ln in range(2, lane_count + 1) if ln % 2 == 0]
+
+    home_running = Decimal("0.00")
+    away_running = Decimal("0.00")
+
+    def _fmt_pts(val: Decimal) -> str:
+        return str(int(val)) if val == val.to_integral_value() else f"{val:.1f}"
+
+    def _format_swimmers_cell(cand: Optional[EntryCandidate]) -> str:
+        if cand is None:
+            return "&nbsp;"
+        if cand.is_relay:
+            raw = cand.athlete_name
+            if "(" in raw and raw.endswith(")"):
+                inner = raw[raw.index("(") + 1 : -1]
+                legs = [part.split(". ", 1)[-1].strip() for part in inner.split(",")]
+                return "<br>".join(html.escape(leg) for leg in legs if leg)
+            return html.escape(raw)
+        exh = " (EXH)" if cand.is_exhibition else ""
+        return html.escape(f"{cand.athlete_name}{exh}")
+
+    def _format_mark_and_place(cand: Optional[EntryCandidate], spec: Any) -> tuple[str, str]:
+        if cand is None:
+            return "&nbsp;", "&nbsp;"
+        sp = scored_by_entry.get(cand.entry_id)
+        if sp is None:
+            return "&nbsp;", "&nbsp;"
+        if sp.status == "DQ":
+            return "DQ", "&nbsp;"
+        if sp.status == "SCRATCH":
+            return "SCR", "&nbsp;"
+        if spec.is_diving:
+            mark = f"{sp.diving_score:.2f}" if sp.diving_score is not None else "&nbsp;"
+        else:
+            mark = format_time_ms(sp.final_time_ms) if sp.final_time_ms else "&nbsp;"
+        if sp.is_exhibition:
+            pl = "EXH"
+        elif sp.place:
+            pl = f"{sp.place}*" if sp.is_jd else str(sp.place)
+        else:
+            pl = "&nbsp;"
+        return mark, pl
+
+    event_blocks_html: list[str] = []
+
+    for ev in gender_events:
+        ev_cands = [c for c in candidates if c.event_code == ev.code]
+        cand_by_id = {c.entry_id: c for c in ev_cands}
+        seeded = event_seeded.get(ev.code, [])
+
+        by_lane: dict[int, EntryCandidate] = {}
+        for r in seeded:
+            ln = int(r["lane"])
+            c_obj = cand_by_id.get(int(r["entry_id"]))
+            if c_obj and ln not in by_lane:
+                by_lane[ln] = c_obj
+
+        home_ev_cands = [c for c in ev_cands if c.team_code == home_team_code]
+        away_ev_cands = [c for c in ev_cands if c.team_code == away_team_code]
+
+        home_slots: list[tuple[int, Optional[EntryCandidate]]] = []
+        for idx, ln in enumerate(odd_lanes):
+            c_match = by_lane.get(ln)
+            if c_match is None and not by_lane and idx < len(home_ev_cands):
+                c_match = home_ev_cands[idx]
+            home_slots.append((ln, c_match))
+
+        away_slots: list[tuple[int, Optional[EntryCandidate]]] = []
+        for idx, ln in enumerate(even_lanes):
+            c_match = by_lane.get(ln)
+            if c_match is None and not by_lane and idx < len(away_ev_cands):
+                c_match = away_ev_cands[idx]
+            away_slots.append((ln, c_match))
+
+        home_ev_pts = sum(
+            (scored_by_entry[c.entry_id].points for c in home_ev_cands if c.entry_id in scored_by_entry),
+            Decimal("0.00"),
+        )
+        away_ev_pts = sum(
+            (scored_by_entry[c.entry_id].points for c in away_ev_cands if c.entry_id in scored_by_entry),
+            Decimal("0.00"),
+        )
+        home_running += home_ev_pts
+        away_running += away_ev_pts
+
+        row_count = max(len(home_slots), len(away_slots), 1)
+        clean_ev_name = (
+            ev.name.replace("Boys ", "")
+            .replace("Girls ", "")
+            .replace("Yard ", "")
+            .replace("Individual Medley", "Indiv. Medley")
+        )
+
+        for r_idx in range(row_count):
+            h_ln, h_cand = home_slots[r_idx] if r_idx < len(home_slots) else (0, None)
+            a_ln, a_cand = away_slots[r_idx] if r_idx < len(away_slots) else (0, None)
+            h_mark, h_pl = _format_mark_and_place(h_cand, ev)
+            a_mark, a_pl = _format_mark_and_place(a_cand, ev)
+
+            row_cells: list[str] = ["<tr>"]
+            if r_idx == 0:
+                row_cells.append(
+                    f'<td class="ev-cell" rowspan="{row_count}">{html.escape(clean_ev_name)}</td>'
+                )
+
+            row_cells.append(f'<td class="ln-cell">{h_ln if h_ln else ""}</td>')
+            row_cells.append(f'<td class="name-cell">{_format_swimmers_cell(h_cand)}</td>')
+            row_cells.append(f'<td class="time-cell">{h_mark}</td>')
+            row_cells.append(f'<td class="pl-cell">{h_pl}</td>')
+
+            if r_idx == 0:
+                row_cells.append(
+                    f'<td class="score-ev" rowspan="{row_count}">{_fmt_pts(home_ev_pts)}</td>'
+                )
+                row_cells.append(
+                    f'<td class="score-run" rowspan="{row_count}">{_fmt_pts(home_running)}</td>'
+                )
+                row_cells.append(
+                    f'<td class="score-run" rowspan="{row_count}">{_fmt_pts(away_running)}</td>'
+                )
+                row_cells.append(
+                    f'<td class="score-ev" rowspan="{row_count}">{_fmt_pts(away_ev_pts)}</td>'
+                )
+
+            row_cells.append(f'<td class="ln-cell">{a_ln if a_ln else ""}</td>')
+            row_cells.append(f'<td class="name-cell">{_format_swimmers_cell(a_cand)}</td>')
+            row_cells.append(f'<td class="time-cell">{a_mark}</td>')
+            row_cells.append(f'<td class="pl-cell">{a_pl}</td>')
+            row_cells.append("</tr>")
+            event_blocks_html.append("".join(row_cells))
+
+    date_str = f"{meet_date.month}/{meet_date.day}/{meet_date.year}"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>{html.escape(meet_name)} - {html.escape(gender_label)} Official Score Sheet</title>
+<style>
+  @page {{
+    size: letter portrait;
+    margin: 0.28in;
+  }}
+  body {{
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 8pt;
+    color: #000;
+    margin: 0;
+    padding: 0;
+  }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+  }}
+  th, td {{
+    border: 1px solid #222;
+    padding: 2px 3px;
+    vertical-align: middle;
+    overflow: hidden;
+  }}
+  .banner-title {{
+    font-size: 11pt;
+    font-weight: 800;
+    text-align: center;
+    letter-spacing: 0.3px;
+    line-height: 1.25;
+  }}
+  .team-box-label {{
+    font-size: 7.5pt;
+    font-weight: 700;
+    text-align: center;
+    background: #f3f4f6;
+  }}
+  .team-box-name {{
+    font-size: 10.5pt;
+    font-weight: 800;
+    text-align: center;
+  }}
+  .col-hdr th {{
+    background: #e5e7eb;
+    font-weight: 700;
+    font-size: 7.5pt;
+    text-align: center;
+  }}
+  .ev-cell {{
+    font-weight: 700;
+    text-align: center;
+    font-size: 7.8pt;
+    background: #fafafa;
+  }}
+  .ln-cell {{
+    text-align: center;
+    font-weight: 700;
+  }}
+  .name-cell {{
+    text-align: left;
+    font-size: 7.3pt;
+    line-height: 1.15;
+  }}
+  .time-cell {{
+    text-align: right;
+    font-family: "Courier New", monospace;
+    font-size: 7.5pt;
+  }}
+  .pl-cell {{
+    text-align: center;
+    font-weight: 700;
+  }}
+  .score-ev {{
+    text-align: center;
+    font-weight: 700;
+    font-size: 8.5pt;
+  }}
+  .score-run {{
+    text-align: center;
+    font-weight: 800;
+    font-size: 9pt;
+    background: #f8fafc;
+  }}
+  .footer-table td {{
+    border: 1px solid #222;
+    padding: 4px 6px;
+    font-size: 8pt;
+  }}
+  .final-score-box {{
+    font-size: 11pt;
+    font-weight: 800;
+    text-align: center;
+  }}
+</style>
+</head>
+<body>
+  <table>
+    <colgroup>
+      <col style="width: 11%;" />
+      <col style="width: 3.5%;" />
+      <col style="width: 17.5%;" />
+      <col style="width: 7.5%;" />
+      <col style="width: 3.5%;" />
+      <col style="width: 6.5%;" />
+      <col style="width: 7%;" />
+      <col style="width: 7%;" />
+      <col style="width: 6.5%;" />
+      <col style="width: 3.5%;" />
+      <col style="width: 17.5%;" />
+      <col style="width: 7.5%;" />
+      <col style="width: 3.5%;" />
+    </colgroup>
+    <thead>
+      <tr>
+        <td colspan="2" style="text-align:center;"><strong>Date</strong><br/>{html.escape(date_str)}</td>
+        <td colspan="3">
+          <div class="team-box-label">HOME TEAM</div>
+          <div class="team-box-name">{html.escape(home_team_name)}</div>
+        </td>
+        <td colspan="4" class="banner-title">
+          HIGH SCHOOL<br/>SWIMMING &amp; DIVING<br/>{html.escape(meet_title_gender)}
+        </td>
+        <td colspan="4">
+          <div class="team-box-label">VISITING TEAM</div>
+          <div class="team-box-name">{html.escape(away_team_name)}</div>
+        </td>
+      </tr>
+      <tr class="col-hdr">
+        <th>Event</th>
+        <th>LN</th>
+        <th>Swimmer(s)</th>
+        <th>Time</th>
+        <th>PL</th>
+        <th>Score</th>
+        <th>Total</th>
+        <th>Total</th>
+        <th>Score</th>
+        <th>LN</th>
+        <th>Swimmer(s)</th>
+        <th>Time</th>
+        <th>PL</th>
+      </tr>
+    </thead>
+    <tbody>
+      {"".join(event_blocks_html)}
+    </tbody>
+  </table>
+
+  <table class="footer-table" style="margin-top:4px;">
+    <tr>
+      <td style="width:24%;">
+        <strong>Scoring:</strong><br/>
+        Relay: 1st: 8 · 2nd: 4 · 3rd: 2<br/>
+        Individual: 1st: 6 · 2nd: 4 · 3rd: 3 · 4th: 2 · 5th: 1
+      </td>
+      <td style="width:16%; text-align:center;">
+        <strong>Final Score — {html.escape(home_team_code)}</strong><br/>
+        <span class="final-score-box">{_fmt_pts(home_running)}</span>
+      </td>
+      <td style="width:16%; text-align:center;">
+        <strong>Final Score — {html.escape(away_team_code)}</strong><br/>
+        <span class="final-score-box">{_fmt_pts(away_running)}</span>
+      </td>
+      <td style="width:22%; vertical-align:bottom;">
+        <strong>Official:</strong><br/><br/>___________________________
+      </td>
+      <td style="width:22%; vertical-align:bottom;">
+        <strong>Official:</strong><br/><br/>___________________________
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+"""
