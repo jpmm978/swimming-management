@@ -1697,6 +1697,61 @@ def render_meet_center_view(
                     st.success("Meet signed off and locked.")
                     st.rerun()
 
+            home_team_obj = rep_odd_team or selected_team or (teams[0] if teams else None)
+            away_team_obj = rep_even_team or next(
+                (t for t in teams if home_team_obj and t.id != home_team_obj.id), home_team_obj
+            )
+            home_code = home_team_obj.code if home_team_obj else "HOME"
+            home_name = home_team_obj.name if home_team_obj else "Home Team"
+            away_code = away_team_obj.code if away_team_obj else "AWAY"
+            away_name = away_team_obj.name if away_team_obj else "Visiting Team"
+
+            cs1, cs2 = st.columns(2)
+            cs1.download_button(
+                "Download Boys Combined Dual-Meet Score Sheet (1-Page HTML)",
+                data=render_dual_meet_combined_scoresheet_html(
+                    meet_name=selected_meet.name,
+                    meet_date=selected_meet.meet_date,
+                    gender_label="Boys",
+                    home_team_code=home_code,
+                    home_team_name=home_name,
+                    away_team_code=away_code,
+                    away_team_name=away_name,
+                    lane_count=selected_meet.lane_count,
+                    candidates=candidates,
+                    scored_rows=boys_rows,
+                    seeding_mode=rep_seeding_mode,
+                    odd_team_id=rep_odd_id,
+                    even_team_id=rep_even_id,
+                    heat_lane_overrides=heat_lane_overrides,
+                    db_entry_attrs=db_entry_attrs,
+                ),
+                file_name=f"meet_{selected_meet.id}_boys_combined_scoresheet.html",
+                mime="text/html",
+            )
+            cs2.download_button(
+                "Download Girls Combined Dual-Meet Score Sheet (1-Page HTML)",
+                data=render_dual_meet_combined_scoresheet_html(
+                    meet_name=selected_meet.name,
+                    meet_date=selected_meet.meet_date,
+                    gender_label="Girls",
+                    home_team_code=home_code,
+                    home_team_name=home_name,
+                    away_team_code=away_code,
+                    away_team_name=away_name,
+                    lane_count=selected_meet.lane_count,
+                    candidates=candidates,
+                    scored_rows=girls_rows,
+                    seeding_mode=rep_seeding_mode,
+                    odd_team_id=rep_odd_id,
+                    even_team_id=rep_even_id,
+                    heat_lane_overrides=heat_lane_overrides,
+                    db_entry_attrs=db_entry_attrs,
+                ),
+                file_name=f"meet_{selected_meet.id}_girls_combined_scoresheet.html",
+                mime="text/html",
+            )
+    
     st.divider()
     with st.expander("Database Sync & Offline Outbox Status", expanded=False):
         is_online = render_deck_sync_bar(
