@@ -144,45 +144,61 @@ def render_printable_results_html(
         else ""
     )
 
+    scale_css = ""
+    if len(scored_rows) > 34:
+        scale_css = """
+  @media print {
+    .print-sheet {
+      transform: scale(0.84);
+      transform-origin: top left;
+      width: 119%;
+    }
+  }"""
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <title>{html.escape(meet_name)} — {html.escape(gender_label)} Official Report</title>
 <style>
-  @page {{ size: letter portrait; margin: 0.45in; }}
-  body {{ font-family: Arial, Helvetica, sans-serif; font-size: 11px; color: #111; margin: 0; }}
-  h1 {{ font-size: 16px; margin: 0 0 4px 0; }}
-  .meta {{ font-size: 11px; color: #444; margin-bottom: 10px; }}
-  .scores {{ display: flex; gap: 20px; margin-bottom: 12px; padding: 8px; background: #f5f7fa; border: 1px solid #cbd5e1; }}
-  .scores ul {{ list-style: none; padding: 0; margin: 0; display: flex; gap: 18px; }}
-  table {{ width: 100%; border-collapse: collapse; margin-bottom: 12px; }}
-  th, td {{ border: 1px solid #cbd5e1; padding: 4px 6px; text-align: left; font-size: 10px; }}
+  @page {{ size: letter portrait; margin: 0.25in; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: Arial, Helvetica, sans-serif; font-size: 9px; color: #111; margin: 0; }}
+  .print-sheet {{ page-break-inside: avoid; break-inside: avoid; }}
+  h1 {{ font-size: 13px; margin: 0 0 2px 0; }}
+  .meta {{ font-size: 9px; color: #444; margin-bottom: 6px; }}
+  .scores {{ display: flex; gap: 14px; margin-bottom: 7px; padding: 4px 6px; background: #f5f7fa; border: 1px solid #cbd5e1; font-size: 9.5px; }}
+  .scores ul {{ list-style: none; padding: 0; margin: 0; display: flex; gap: 14px; }}
+  table {{ width: 100%; border-collapse: collapse; margin-bottom: 7px; }}
+  th, td {{ border: 1px solid #cbd5e1; padding: 2px 4px; text-align: left; font-size: 8px; line-height: 1.15; }}
   th {{ background: #e2e8f0; }}
-  .notes-box {{ margin-bottom: 14px; padding: 8px; background: #fffbeb; border: 1px solid #f59e0b; font-size: 10px; }}
-  .notes-box ul {{ margin: 4px 0 0 18px; padding: 0; }}
-  .signoff {{ margin-top: 18px; display: flex; justify-content: space-between; gap: 24px; }}
-  .sig-line {{ flex: 1; border-top: 1px solid #111; padding-top: 4px; font-size: 10px; }}
+  .notes-box {{ margin-bottom: 7px; padding: 4px 6px; background: #fffbeb; border: 1px solid #f59e0b; font-size: 8px; line-height: 1.2; }}
+  .notes-box ul {{ margin: 2px 0 0 14px; padding: 0; }}
+  .signoff {{ margin-top: 8px; display: flex; justify-content: space-between; gap: 20px; page-break-inside: avoid; break-inside: avoid; }}
+  .sig-line {{ flex: 1; border-top: 1px solid #111; padding-top: 2px; font-size: 8.5px; }}
+  {scale_css}
 </style>
 </head>
 <body>
-  <h1>{html.escape(meet_name)} — {html.escape(gender_label)} Official Meet Report</h1>
-  <div class="meta">Date: {html.escape(meet_date.isoformat())} · Governing Rules: MIAA / NFHS</div>
-  <div class="scores"><strong>Final Score:</strong><ul>{totals_html}</ul></div>
-  <table>
-    <thead>
-      <tr>
-        <th>Event</th><th>Place</th><th>Team</th><th>Swimmer / Relay</th><th>Time / Score</th><th>Status</th><th>Pts</th><th>Official Notes</th>
-      </tr>
-    </thead>
-    <tbody>
-      {body_rows}
-    </tbody>
-  </table>
-  {notes_block}
-  <div class="signoff">
-    <div class="sig-line">Referee Signature / Date</div>
-    <div class="sig-line">Scoring / Meet Director Signature / Date</div>
+  <div class="print-sheet">
+    <h1>{html.escape(meet_name)} — {html.escape(gender_label)} Official Meet Report</h1>
+    <div class="meta">Date: {html.escape(meet_date.isoformat())} · Governing Rules: MIAA / NFHS</div>
+    <div class="scores"><strong>Final Score:</strong><ul>{totals_html}</ul></div>
+    <table>
+      <thead>
+        <tr>
+          <th>Event</th><th>Place</th><th>Team</th><th>Swimmer / Relay</th><th>Time / Score</th><th>Status</th><th>Pts</th><th>Official Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {body_rows}
+      </tbody>
+    </table>
+    {notes_block}
+    <div class="signoff">
+      <div class="sig-line">Referee Signature / Date</div>
+      <div class="sig-line">Scoring / Meet Director Signature / Date</div>
+    </div>
   </div>
 </body>
 </html>"""
@@ -778,6 +794,7 @@ def render_dual_meet_combined_scoresheet_html(
         return mark, pl
 
     event_blocks_html: list[str] = []
+    total_body_rows = 0
 
     for ev in gender_events:
         ev_cands = [c for c in candidates if c.event_code == ev.code]
@@ -820,6 +837,7 @@ def render_dual_meet_combined_scoresheet_html(
         away_running += away_ev_pts
 
         row_count = max(len(home_slots), len(away_slots), 1)
+        total_body_rows += row_count
         clean_ev_name = (
             ev.name.replace("Boys ", "")
             .replace("Girls ", "")
@@ -867,6 +885,24 @@ def render_dual_meet_combined_scoresheet_html(
 
     date_str = f"{meet_date.month}/{meet_date.day}/{meet_date.year}"
 
+    print_scale = 1.0
+    if total_body_rows > 48:
+        print_scale = 0.80
+    elif total_body_rows > 38:
+        print_scale = 0.88
+
+    scale_rule = ""
+    if print_scale < 1.0:
+        inv_pct = round(100.0 / print_scale, 2)
+        scale_rule = f"""
+  @media print {{
+    .sheet-page {{
+      transform: scale({print_scale});
+      transform-origin: top left;
+      width: {inv_pct}%;
+    }}
+  }}"""
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -875,14 +911,21 @@ def render_dual_meet_combined_scoresheet_html(
 <style>
   @page {{
     size: letter portrait;
-    margin: 0.28in;
+    margin: 0.2in;
+  }}
+  * {{
+    box-sizing: border-box;
   }}
   body {{
     font-family: Arial, Helvetica, sans-serif;
-    font-size: 8pt;
+    font-size: 7pt;
     color: #000;
     margin: 0;
     padding: 0;
+  }}
+  .sheet-page {{
+    page-break-inside: avoid;
+    break-inside: avoid;
   }}
   table {{
     width: 100%;
@@ -891,157 +934,174 @@ def render_dual_meet_combined_scoresheet_html(
   }}
   th, td {{
     border: 1px solid #222;
-    padding: 2px 3px;
+    padding: 1px 2.5px;
     vertical-align: middle;
     overflow: hidden;
   }}
   .banner-title {{
-    font-size: 11pt;
+    font-size: 9.5pt;
     font-weight: 800;
     text-align: center;
-    letter-spacing: 0.3px;
-    line-height: 1.25;
+    letter-spacing: 0.2px;
+    line-height: 1.15;
   }}
   .team-box-label {{
-    font-size: 7.5pt;
+    font-size: 6.5pt;
     font-weight: 700;
     text-align: center;
     background: #f3f4f6;
+    line-height: 1.1;
   }}
   .team-box-name {{
-    font-size: 10.5pt;
+    font-size: 9pt;
     font-weight: 800;
     text-align: center;
+    line-height: 1.15;
   }}
   .col-hdr th {{
     background: #e5e7eb;
     font-weight: 700;
-    font-size: 7.5pt;
+    font-size: 6.8pt;
     text-align: center;
+    padding: 1.5px 2px;
   }}
   .ev-cell {{
     font-weight: 700;
     text-align: center;
-    font-size: 7.8pt;
+    font-size: 7pt;
+    line-height: 1.1;
     background: #fafafa;
   }}
   .ln-cell {{
     text-align: center;
     font-weight: 700;
+    font-size: 7pt;
+    line-height: 1.08;
   }}
   .name-cell {{
     text-align: left;
-    font-size: 7.3pt;
-    line-height: 1.15;
+    font-size: 6.4pt;
+    line-height: 1.05;
   }}
   .time-cell {{
     text-align: right;
     font-family: "Courier New", monospace;
-    font-size: 7.5pt;
+    font-size: 6.7pt;
+    line-height: 1.08;
   }}
   .pl-cell {{
     text-align: center;
     font-weight: 700;
+    font-size: 7pt;
+    line-height: 1.08;
   }}
   .score-ev {{
     text-align: center;
     font-weight: 700;
-    font-size: 8.5pt;
+    font-size: 7.5pt;
   }}
   .score-run {{
     text-align: center;
     font-weight: 800;
-    font-size: 9pt;
+    font-size: 7.8pt;
     background: #f8fafc;
+  }}
+  .footer-table {{
+    break-inside: avoid;
+    page-break-inside: avoid;
   }}
   .footer-table td {{
     border: 1px solid #222;
-    padding: 4px 6px;
-    font-size: 8pt;
+    padding: 2.5px 4px;
+    font-size: 6.8pt;
+    line-height: 1.15;
   }}
   .final-score-box {{
-    font-size: 11pt;
+    font-size: 9.5pt;
     font-weight: 800;
     text-align: center;
   }}
+  {scale_rule}
 </style>
 </head>
 <body>
-  <table>
-    <colgroup>
-      <col style="width: 11%;" />
-      <col style="width: 3.5%;" />
-      <col style="width: 17.5%;" />
-      <col style="width: 7.5%;" />
-      <col style="width: 3.5%;" />
-      <col style="width: 6.5%;" />
-      <col style="width: 7%;" />
-      <col style="width: 7%;" />
-      <col style="width: 6.5%;" />
-      <col style="width: 3.5%;" />
-      <col style="width: 17.5%;" />
-      <col style="width: 7.5%;" />
-      <col style="width: 3.5%;" />
-    </colgroup>
-    <thead>
-      <tr>
-        <td colspan="2" style="text-align:center;"><strong>Date</strong><br/>{html.escape(date_str)}</td>
-        <td colspan="3">
-          <div class="team-box-label">HOME TEAM</div>
-          <div class="team-box-name">{html.escape(home_team_name)}</div>
-        </td>
-        <td colspan="4" class="banner-title">
-          HIGH SCHOOL<br/>SWIMMING &amp; DIVING<br/>{html.escape(meet_title_gender)}
-        </td>
-        <td colspan="4">
-          <div class="team-box-label">VISITING TEAM</div>
-          <div class="team-box-name">{html.escape(away_team_name)}</div>
-        </td>
-      </tr>
-      <tr class="col-hdr">
-        <th>Event</th>
-        <th>LN</th>
-        <th>Swimmer(s)</th>
-        <th>Time</th>
-        <th>PL</th>
-        <th>Score</th>
-        <th>Total</th>
-        <th>Total</th>
-        <th>Score</th>
-        <th>LN</th>
-        <th>Swimmer(s)</th>
-        <th>Time</th>
-        <th>PL</th>
-      </tr>
-    </thead>
-    <tbody>
-      {"".join(event_blocks_html)}
-    </tbody>
-  </table>
+  <div class="sheet-page">
+    <table>
+      <colgroup>
+        <col style="width: 11%;" />
+        <col style="width: 3.5%;" />
+        <col style="width: 17.5%;" />
+        <col style="width: 7.5%;" />
+        <col style="width: 3.5%;" />
+        <col style="width: 6.5%;" />
+        <col style="width: 7%;" />
+        <col style="width: 7%;" />
+        <col style="width: 6.5%;" />
+        <col style="width: 3.5%;" />
+        <col style="width: 17.5%;" />
+        <col style="width: 7.5%;" />
+        <col style="width: 3.5%;" />
+      </colgroup>
+      <thead>
+        <tr>
+          <td colspan="2" style="text-align:center;"><strong>Date</strong><br/>{html.escape(date_str)}</td>
+          <td colspan="3">
+            <div class="team-box-label">HOME TEAM</div>
+            <div class="team-box-name">{html.escape(home_team_name)}</div>
+          </td>
+          <td colspan="4" class="banner-title">
+            HIGH SCHOOL<br/>SWIMMING &amp; DIVING<br/>{html.escape(meet_title_gender)}
+          </td>
+          <td colspan="4">
+            <div class="team-box-label">VISITING TEAM</div>
+            <div class="team-box-name">{html.escape(away_team_name)}</div>
+          </td>
+        </tr>
+        <tr class="col-hdr">
+          <th>Event</th>
+          <th>LN</th>
+          <th>Swimmer(s)</th>
+          <th>Time</th>
+          <th>PL</th>
+          <th>Score</th>
+          <th>Total</th>
+          <th>Total</th>
+          <th>Score</th>
+          <th>LN</th>
+          <th>Swimmer(s)</th>
+          <th>Time</th>
+          <th>PL</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(event_blocks_html)}
+      </tbody>
+    </table>
 
-  <table class="footer-table" style="margin-top:4px;">
-    <tr>
-      <td style="width:24%;">
-        <strong>Scoring:</strong><br/>
-        Relay: 1st: 8 · 2nd: 4 · 3rd: 2<br/>
-        Individual: 1st: 6 · 2nd: 4 · 3rd: 3 · 4th: 2 · 5th: 1
-      </td>
-      <td style="width:16%; text-align:center;">
-        <strong>Final Score — {html.escape(home_team_code)}</strong><br/>
-        <span class="final-score-box">{_fmt_pts(home_running)}</span>
-      </td>
-      <td style="width:16%; text-align:center;">
-        <strong>Final Score — {html.escape(away_team_code)}</strong><br/>
-        <span class="final-score-box">{_fmt_pts(away_running)}</span>
-      </td>
-      <td style="width:22%; vertical-align:bottom;">
-        <strong>Official:</strong><br/><br/>___________________________
-      </td>
-      <td style="width:22%; vertical-align:bottom;">
-        <strong>Official:</strong><br/><br/>___________________________
-      </td>
-    </tr>
-  </table>
+    <table class="footer-table" style="margin-top:3px;">
+      <tr>
+        <td style="width:26%;">
+          <strong>Scoring:</strong><br/>
+          Relay: 1st: 8 · 2nd: 4 · 3rd: 2<br/>
+          Individual: 1st: 6 · 2nd: 4 · 3rd: 3 · 4th: 2 · 5th: 1
+        </td>
+        <td style="width:15%; text-align:center;">
+          <strong>Final — {html.escape(home_team_code)}</strong><br/>
+          <span class="final-score-box">{_fmt_pts(home_running)}</span>
+        </td>
+        <td style="width:15%; text-align:center;">
+          <strong>Final — {html.escape(away_team_code)}</strong><br/>
+          <span class="final-score-box">{_fmt_pts(away_running)}</span>
+        </td>
+        <td style="width:22%; vertical-align:bottom;">
+          <strong>Official:</strong><br/>_______________________
+        </td>
+        <td style="width:22%; vertical-align:bottom;">
+          <strong>Official:</strong><br/>_______________________
+        </td>
+      </tr>
+    </table>
+  </div>
 </body>
 </html>
 """
