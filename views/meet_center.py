@@ -270,8 +270,10 @@ def render_meet_center_view(
                 st.info("Create or select an Active Meet in the top bar first.")
     else:
         athlete_ids_by_team: dict[int, set[int]] = {}
+        team_id_by_athlete: dict[int, int] = {}
         for sr in season_rosters:
             athlete_ids_by_team.setdefault(sr.team_id, set()).add(sr.athlete_id)
+            team_id_by_athlete.setdefault(sr.athlete_id, sr.team_id)
 
         relay_meta_by_entry: dict[int, dict] = {}
         decision_meta_by_entry: dict[int, dict] = {}
@@ -423,6 +425,9 @@ def render_meet_center_view(
                     rows.append(
                         {
                             "entry_id": c.entry_id,
+                            "athlete_id": c.athlete_id,
+                            "team_id": c.team_id,
+                            "is_relay": c.is_relay,
                             "heat": int(heat_val),
                             "lane": int(lane_val),
                             "team_code": c.team_code,
@@ -444,18 +449,249 @@ def render_meet_center_view(
             else:
                 rows = assign_center_out_lanes(ev_entries, lane_count=selected_meet.lane_count)
 
+            cand_map = {int(c.entry_id): c for c in ev_entries}
             for r in rows:
                 eid = int(r["entry_id"])
                 db_e = db_by_id.get(eid)
+                c_obj = cand_map.get(eid)
                 if db_e is not None:
                     r["is_exhibition"] = bool(db_e.is_exhibition)
+                if c_obj is not None:
+                    r["athlete_id"] = c_obj.athlete_id
+                    r["team_id"] = c_obj.team_id
+                    r["is_relay"] = c_obj.is_relay
 
             rows.sort(key=lambda item: (int(item["heat"]), int(item["lane"])))
             return rows
 
         with tab_entries:
             if active_user and not selected_meet.is_locked and teams:
-                with st.expander("1. Individual Event Checkboxes (Heat & Lane Per Row)", expanded=True):
+                with st.expander("1. Event Lane-by-Lane Seeding (Select Swimmer Per Lane)", expanded=True):
+                    ev_top1, ev_top2, ev_top3 = st.columns([2.1, 0.8, 1.3])
+                    lane_ev = ev_top1.selectbox(
+                        "Select Event",
+                        options=[ev for ev in MIAA_STANDARD_EVENTS if not ev.is_relay],
+                        format_func=lambda ev: f"#{ev.event_number} · {ev.name}",
+                        key=f"lane_builder_event_{selected_meet.id}",
+                    )
+                    lane_heat = int(
+                        ev_top2.number_input(
+                            "Heat",
+                            min_value=1,
+                            max_value=12,
+                            value=1,
+                            key=f"lane_builder_heat_{selected_meet.id}",
+                        )
+                    )
+                    team_filter_opts: list[Team | None] = [None] + teams
+                    lane_team_filter = ev_top3.selectbox(
+                        "Swimmer Filter",
+                        options=team_filter_opts,
+                        format_func=lambda t: "All Teams (Eligible Gender)" if t is None else f"{t.code} — {t.name}",
+                        key=f"lane_builder_team_filter_{selected_meet.id}",
+                    )
+
+                    def _ev_gender_ok(ath: Athlete) -> bool:
+                        if ath.gender is None or ath.gender == "X":
+                            return True
+                        if lane_ev.gender == "B":
+                            return ath.gender == "M"
+                        if lane_ev.gender == "G":
+                            return ath.gender == "F"
+                        return True
+
+                    if lane_team_filter is not None:
+                        allowed_ids = athlete_ids_by_team.get(lane_team_filter.id, set())
+                        eligible_pool = [a for a in athletes if a.id in allowed_ids and _ev_gender_ok(a)]
+                    else:
+                        eligible_pool = [a for a in athletes if _ev_gender_ok(a)]
+
+                    existing_ev_rows = _get_seeded_rows_for_event(
+                        lane_ev.code,
+                        seeding_mode=st.session_state.get(
+                            f"seeding_mode_{selected_meet.id}", "Manual / Entry Heat & Lane"
+                        ),
+                    )
+                    heat_lane_existing: dict[int, dict] = {}
+                    for r in existing_ev_rows:
+                        if int(r["heat"]) == lane_heat and not r.get("is_relay"):
+                            heat_lane_existing[int(r["lane"])] = r
+
+                    pool_by_id = {a.id: a for a in eligible_pool}
+                    for r in heat_lane_existing.values():
+                        aid_ex = r.get("athlete_id")
+                        if aid_ex and aid_ex in athlete_map and aid_ex not in pool_by_id:
+                            eligible_pool.append(athlete_map[aid_ex])
+                            pool_by_id[aid_ex] = athlete_map[aid_ex]
+
+                    swimmer_dropdown_opts: list[Athlete | None] = [None] + eligible_pool
+                    swimmer_dropdown_ids = [None] + [a.id for a in eligible_pool]
+
+                    def _fmt_lane_swimmer(a: Athlete | None) -> str:
+                        if a is None:
+                            return "-- Empty Lane --"
+                        t_id = team_id_by_athlete.get(a.id)
+                        t_cd = team_map[t_id].code if (t_id and t_id in team_map) else "—"
+                        ind_c, tot_c = _athlete_event_counts(a.id)
+                        return f"{a.last_name}, {a.first_name} ({t_cd} · {ind_c}/2 ind, {tot_c}/4 tot)"
+
+                    st.caption(
+                        f"Assign swimmers to lanes for **#{lane_ev.event_number} · {lane_ev.name} — Heat {lane_heat}**:"
+                    )
+                    lb_hdr = st.columns([0.7, 2.7, 1.1, 0.7])
+                    lb_hdr[0].caption("Lane")
+                    lb_hdr[1].caption("Swimmer")
+                    lb_hdr[2].caption("Seed Time / Pts")
+                    lb_hdr[3].caption("EXH")
+
+                    lane_selections: dict[int, tuple[Athlete | None, str, bool]] = {}
+                    for ln in range(1, selected_meet.lane_count + 1):
+                        cur_slot = heat_lane_existing.get(ln)
+                        cur_ath_id = cur_slot.get("athlete_id") if cur_slot else None
+                        default_idx = (
+                            swimmer_dropdown_ids.index(cur_ath_id)
+                            if cur_ath_id in swimmer_dropdown_ids
+                            else 0
+                        )
+                        default_seed = cur_slot["seed_time"] if cur_slot else "NT"
+                        default_exh = bool(cur_slot["is_exhibition"]) if cur_slot else False
+
+                        lc = st.columns([0.7, 2.7, 1.1, 0.7])
+                        lc[0].markdown(f"**Lane {ln}**")
+                        chosen_ath = lc[1].selectbox(
+                            f"Lane {ln} Swimmer",
+                            options=swimmer_dropdown_opts,
+                            index=default_idx,
+                            format_func=_fmt_lane_swimmer,
+                            key=f"lb_swimmer_{selected_meet.id}_{lane_ev.code}_h{lane_heat}_l{ln}",
+                            label_visibility="collapsed",
+                        )
+                        seed_in = lc[2].text_input(
+                            f"Lane {ln} Seed",
+                            value=default_seed,
+                            disabled=(chosen_ath is None or lane_ev.is_diving),
+                            key=f"lb_seed_{selected_meet.id}_{lane_ev.code}_h{lane_heat}_l{ln}",
+                            label_visibility="collapsed",
+                        )
+                        exh_in = lc[3].checkbox(
+                            "EXH",
+                            value=default_exh,
+                            disabled=(chosen_ath is None),
+                            key=f"lb_exh_{selected_meet.id}_{lane_ev.code}_h{lane_heat}_l{ln}",
+                        )
+                        lane_selections[ln] = (chosen_ath, seed_in, exh_in)
+
+                    if st.button(
+                        f"Save Heat {lane_heat} Lane Assignments",
+                        type="primary",
+                        key=f"save_lb_{selected_meet.id}_{lane_ev.code}_h{lane_heat}",
+                    ):
+                        chosen_ids = [ath.id for ath, _, _ in lane_selections.values() if ath is not None]
+                        if len(chosen_ids) != len(set(chosen_ids)):
+                            st.error("The same swimmer is selected in multiple lanes of this heat.")
+                        else:
+                            updated_slots: list[tuple[int, int, int]] = []
+                            removed_eids: list[int] = []
+                            with repo.session() as session:
+                                ev_db_entries = list(
+                                    session.scalars(
+                                        select(Entry).where(
+                                            Entry.meet_id == selected_meet.id,
+                                            Entry.event_code == lane_ev.code,
+                                            Entry.is_relay.is_(False),
+                                        )
+                                    ).all()
+                                )
+                                entry_by_athlete = {e.athlete_id: e for e in ev_db_entries if e.athlete_id}
+
+                                for ln, (ath_obj, seed_txt, is_exh_flag) in lane_selections.items():
+                                    prev_slot = heat_lane_existing.get(ln)
+                                    if ath_obj is None:
+                                        if prev_slot is not None:
+                                            old_eid = int(prev_slot["entry_id"])
+                                            old_res = session.scalar(
+                                                select(OfficialResult).where(
+                                                    OfficialResult.meet_id == selected_meet.id,
+                                                    OfficialResult.entry_id == old_eid,
+                                                )
+                                            )
+                                            if old_res is not None:
+                                                session.delete(old_res)
+                                                session.flush()
+                                            old_ent = session.get(Entry, old_eid)
+                                            if old_ent is not None:
+                                                session.delete(old_ent)
+                                            removed_eids.append(old_eid)
+                                    else:
+                                        if prev_slot is not None and prev_slot.get("athlete_id") != ath_obj.id:
+                                            old_eid = int(prev_slot["entry_id"])
+                                            old_res = session.scalar(
+                                                select(OfficialResult).where(
+                                                    OfficialResult.meet_id == selected_meet.id,
+                                                    OfficialResult.entry_id == old_eid,
+                                                )
+                                            )
+                                            if old_res is not None:
+                                                session.delete(old_res)
+                                                session.flush()
+                                            old_ent = session.get(Entry, old_eid)
+                                            if old_ent is not None:
+                                                session.delete(old_ent)
+                                            removed_eids.append(old_eid)
+
+                                        existing_ath_entry = entry_by_athlete.get(ath_obj.id)
+                                        seed_ms_val = None if lane_ev.is_diving else parse_time_to_ms(seed_txt)
+                                        resolved_team_id = team_id_by_athlete.get(
+                                            ath_obj.id,
+                                            lane_team_filter.id
+                                            if lane_team_filter
+                                            else (selected_team.id if selected_team else teams[0].id),
+                                        )
+                                        if existing_ath_entry is not None:
+                                            existing_ath_entry.team_id = resolved_team_id
+                                            existing_ath_entry.is_exhibition = is_exh_flag
+                                            existing_ath_entry.seed_time_ms = seed_ms_val
+                                            if hasattr(existing_ath_entry, "heat_number"):
+                                                existing_ath_entry.heat_number = lane_heat
+                                            if hasattr(existing_ath_entry, "lane_number"):
+                                                existing_ath_entry.lane_number = ln
+                                            updated_slots.append((existing_ath_entry.id, lane_heat, ln))
+                                        else:
+                                            new_ent = Entry(
+                                                meet_id=selected_meet.id,
+                                                team_id=resolved_team_id,
+                                                athlete_id=ath_obj.id,
+                                                event_code=lane_ev.code,
+                                                is_relay=False,
+                                                is_exhibition=is_exh_flag,
+                                                seed_time_ms=seed_ms_val,
+                                            )
+                                            if hasattr(new_ent, "heat_number"):
+                                                new_ent.heat_number = lane_heat
+                                            if hasattr(new_ent, "lane_number"):
+                                                new_ent.lane_number = ln
+                                            session.add(new_ent)
+                                            session.flush()
+                                            updated_slots.append((new_ent.id, lane_heat, ln))
+
+                                session.commit()
+
+                            for r_eid in removed_eids:
+                                heat_lane_overrides.pop(r_eid, None)
+                                jd_overrides.pop(r_eid, None)
+                                place_overrides.pop(r_eid, None)
+                                points_overrides.pop(r_eid, None)
+                                decision_notes_overrides.pop(r_eid, None)
+
+                            for u_eid, h_num, l_num in updated_slots:
+                                heat_lane_overrides[u_eid] = {"heat": h_num, "lane": l_num}
+
+                            st.success(
+                                f"Saved Heat {lane_heat} lane assignments for #{lane_ev.event_number} · {lane_ev.name}."
+                            )
+                            st.rerun()
+
+                with st.expander("2. Individual Event Checkboxes (By Swimmer)", expanded=False):
                     sw_c1, sw_c2 = st.columns([1.4, 2.0])
                     matrix_team = sw_c1.selectbox(
                         "Entry Team",
@@ -625,7 +861,7 @@ def render_meet_center_view(
                                 )
                                 st.rerun()
 
-                with st.expander("2. Relay Squad Builder (A, B, C, D — Select 4 Swimmers)", expanded=True):
+                with st.expander("3. Relay Squad Builder (A, B, C, D — Select 4 Swimmers)", expanded=True):
                     rc1, rc2, rc3, rc4 = st.columns([1.3, 1.8, 0.8, 1.0])
                     relay_team = rc1.selectbox(
                         "Relay Team",
@@ -770,7 +1006,7 @@ def render_meet_center_view(
                                 )
                                 st.rerun()
 
-                with st.expander("3. Import Visiting Team Roster & Entries (.hy3 / .cl2)", expanded=False):
+                with st.expander("4. Import Visiting Team Roster & Entries (.hy3 / .cl2)", expanded=False):
                     from importers.hytek_entries_importer import parse_hy3_or_cl2_entries
 
                     hy_file = st.file_uploader(
