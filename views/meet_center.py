@@ -255,6 +255,51 @@ def render_meet_center_view(
         ]
     )
 
+    # Resolve persistent Home/Away team and lane assignment config for the active meet
+    home_team_cfg: Team | None = None
+    away_team_cfg: Team | None = None
+    home_lanes_parity = "Odd Lanes (1, 3, 5...)"
+    away_lanes_parity = "Even Lanes (2, 4, 6...)"
+
+    if selected_meet and teams:
+        meet_team_ids_in_entries = []
+        for e in db_entries:
+            if e.team_id in team_map and e.team_id not in meet_team_ids_in_entries:
+                meet_team_ids_in_entries.append(e.team_id)
+
+        default_home_obj = (
+            selected_team
+            if (selected_team and selected_team.id in team_map)
+            else (team_map[meet_team_ids_in_entries[0]] if meet_team_ids_in_entries else teams[0])
+        )
+        default_away_obj = next(
+            (team_map[tid] for tid in meet_team_ids_in_entries if tid != default_home_obj.id),
+            next((t for t in teams if t.id != default_home_obj.id), default_home_obj),
+        )
+
+        home_id_key = f"meet_home_team_id_{selected_meet.id}"
+        away_id_key = f"meet_away_team_id_{selected_meet.id}"
+        home_parity_key = f"meet_home_parity_{selected_meet.id}"
+        away_parity_key = f"meet_away_parity_{selected_meet.id}"
+
+        if home_id_key not in st.session_state or st.session_state[home_id_key] not in team_map:
+            st.session_state[home_id_key] = default_home_obj.id
+        if away_id_key not in st.session_state or st.session_state[away_id_key] not in team_map:
+            st.session_state[away_id_key] = default_away_obj.id
+        if home_parity_key not in st.session_state:
+            st.session_state[home_parity_key] = "Odd Lanes (1, 3, 5...)"
+        if away_parity_key not in st.session_state:
+            st.session_state[away_parity_key] = (
+                "Even Lanes (2, 4, 6...)"
+                if st.session_state[home_parity_key].startswith("Odd")
+                else "Odd Lanes (1, 3, 5...)"
+            )
+
+        home_team_cfg = team_map[st.session_state[home_id_key]]
+        away_team_cfg = team_map[st.session_state[away_id_key]]
+        home_lanes_parity = st.session_state[home_parity_key]
+        away_lanes_parity = st.session_state[away_parity_key]
+
     with tab_setup:
         if selected_meet:
             st.success(
@@ -262,6 +307,77 @@ def render_meet_center_view(
                 f"{selected_meet.course.value} · {selected_meet.lane_count} lanes · "
                 f"Status: `{selected_meet.status.value}`"
             )
+
+            if teams:
+                st.subheader("Dual-Meet Teams & Lane Assignments")
+                st.caption(
+                    "Set the Home Team, Visiting (Away) Team, and which lanes each team swims in. "
+                    "These selections drive Seeding defaults and Official Score Sheet headers."
+                )
+                parity_options = ["Odd Lanes (1, 3, 5...)", "Even Lanes (2, 4, 6...)"]
+                team_ids_list = [t.id for t in teams]
+
+                with st.form(key=f"meet_teams_lanes_form_{selected_meet.id}"):
+                    hc1, hc2 = st.columns([1.8, 1.4])
+                    chosen_home_id = hc1.selectbox(
+                        "Home Team",
+                        options=team_ids_list,
+                        index=team_ids_list.index(home_team_cfg.id) if home_team_cfg else 0,
+                        format_func=lambda tid: f"{team_map[tid].code} — {team_map[tid].name}",
+                    )
+                    chosen_home_parity = hc2.selectbox(
+                        "Home Team Lanes",
+                        options=parity_options,
+                        index=parity_options.index(home_lanes_parity),
+                    )
+
+                    ac1, ac2 = st.columns([1.8, 1.4])
+                    chosen_away_id = ac1.selectbox(
+                        "Visiting (Away) Team",
+                        options=team_ids_list,
+                        index=team_ids_list.index(away_team_cfg.id) if away_team_cfg else 0,
+                        format_func=lambda tid: f"{team_map[tid].code} — {team_map[tid].name}",
+                    )
+                    chosen_away_parity = ac2.selectbox(
+                        "Visiting (Away) Team Lanes",
+                        options=parity_options,
+                        index=parity_options.index(away_lanes_parity),
+                    )
+
+                    if st.form_submit_button("Save Home / Away Teams & Lanes", type="primary"):
+                        if chosen_home_id == chosen_away_id and len(team_ids_list) > 1:
+                            st.warning("Home Team and Visiting Team are set to the same team.")
+                        if chosen_home_parity == chosen_away_parity:
+                            chosen_away_parity = (
+                                "Even Lanes (2, 4, 6...)"
+                                if chosen_home_parity.startswith("Odd")
+                                else "Odd Lanes (1, 3, 5...)"
+                            )
+                        st.session_state[f"meet_home_team_id_{selected_meet.id}"] = chosen_home_id
+                        st.session_state[f"meet_away_team_id_{selected_meet.id}"] = chosen_away_id
+                        st.session_state[f"meet_home_parity_{selected_meet.id}"] = chosen_home_parity
+                        st.session_state[f"meet_away_parity_{selected_meet.id}"] = chosen_away_parity
+
+                        # Sync Tab 2 odd/even seeding dropdowns to match
+                        if chosen_home_parity.startswith("Odd"):
+                            st.session_state[f"odd_lanes_team_{selected_meet.id}"] = team_map[chosen_home_id]
+                            st.session_state[f"even_lanes_team_{selected_meet.id}"] = team_map[chosen_away_id]
+                        else:
+                            st.session_state[f"odd_lanes_team_{selected_meet.id}"] = team_map[chosen_away_id]
+                            st.session_state[f"even_lanes_team_{selected_meet.id}"] = team_map[chosen_home_id]
+
+                        st.success(
+                            f"Saved: **Home:** {team_map[chosen_home_id].code} ({chosen_home_parity}) · "
+                            f"**Away:** {team_map[chosen_away_id].code} ({chosen_away_parity})."
+                        )
+                        st.rerun()
+
+                home_team_cfg = team_map[st.session_state[f"meet_home_team_id_{selected_meet.id}"]]
+                away_team_cfg = team_map[st.session_state[f"meet_away_team_id_{selected_meet.id}"]]
+                home_lanes_parity = st.session_state[f"meet_home_parity_{selected_meet.id}"]
+                away_lanes_parity = st.session_state[f"meet_away_parity_{selected_meet.id}"]
+
+        st.divider()
         if active_user and selected_org and selected_season:
             with st.form("meet_center_create_meet"):
                 meet_name = st.text_input("New Meet Title", placeholder="e.g., GAR vs. Opponent Dual Meet")
@@ -514,6 +630,18 @@ def render_meet_center_view(
             rows.sort(key=lambda item: (int(item["heat"]), int(item["lane"])))
             return rows
 
+        # Determine configured Odd/Even teams from Tab 1 Home/Away settings
+        cfg_odd_team = (
+            home_team_cfg
+            if (home_team_cfg and home_lanes_parity.startswith("Odd"))
+            else away_team_cfg
+        )
+        cfg_even_team = (
+            away_team_cfg
+            if (home_team_cfg and home_lanes_parity.startswith("Odd"))
+            else home_team_cfg
+        )
+
         with tab_entries:
             if active_user and not selected_meet.is_locked and teams:
                 with st.expander("1. Event Lane-by-Lane Seeding (Select Swimmer Per Lane)", expanded=True):
@@ -626,8 +754,13 @@ def render_meet_center_view(
                                 else default_exh_for_heat
                             )
 
+                            lane_team_hint = ""
+                            if cfg_odd_team and cfg_even_team:
+                                owner_code = cfg_odd_team.code if (ln % 2 == 1) else cfg_even_team.code
+                                lane_team_hint = f" · `{owner_code}`"
+
                             lc = st.columns([0.7, 2.7, 1.1, 0.7])
-                            lc[0].markdown(f"**Lane {ln}**")
+                            lc[0].markdown(f"**Lane {ln}**{lane_team_hint}")
                             chosen_ath = lc[1].selectbox(
                                 f"Lane {ln} Swimmer",
                                 options=swimmer_dropdown_opts,
@@ -719,7 +852,7 @@ def render_meet_center_view(
                                             ath_obj.id,
                                             lane_team_filter.id
                                             if lane_team_filter
-                                            else (selected_team.id if selected_team else teams[0].id),
+                                            else (home_team_cfg.id if home_team_cfg else teams[0].id),
                                         )
                                         if existing_ath_entry is not None:
                                             existing_ath_entry.team_id = resolved_team_id
@@ -770,7 +903,7 @@ def render_meet_center_view(
                     matrix_team = sw_c1.selectbox(
                         "Entry Team",
                         options=teams,
-                        index=teams.index(selected_team) if selected_team in teams else 0,
+                        index=teams.index(home_team_cfg) if home_team_cfg in teams else 0,
                         format_func=lambda t: f"{t.name} ({t.code})",
                         key="matrix_entry_team",
                     )
@@ -947,7 +1080,7 @@ def render_meet_center_view(
                     relay_team = rc1.selectbox(
                         "Relay Team",
                         options=teams,
-                        index=teams.index(selected_team) if selected_team in teams else 0,
+                        index=teams.index(home_team_cfg) if home_team_cfg in teams else 0,
                         format_func=lambda t: f"{t.name} ({t.code})",
                         key="relay_squad_team",
                     )
@@ -1109,7 +1242,7 @@ def render_meet_center_view(
                         vis_code_input = (
                             st.text_input(
                                 "Visiting Team Code",
-                                value=parsed_hy.team_code or "VIS",
+                                value=parsed_hy.team_code or (away_team_cfg.code if away_team_cfg else "VIS"),
                                 max_chars=8,
                                 key=f"hy_vis_code_{selected_meet.id}",
                             )
@@ -1246,11 +1379,12 @@ def render_meet_center_view(
 
                                 session.commit()
 
+                            st.session_state[f"meet_away_team_id_{selected_meet.id}"] = vis_team.id
                             for eid_imp, h_num, l_num in imported_slots:
                                 heat_lane_overrides[eid_imp] = {"heat": h_num, "lane": l_num}
 
                             st.success(
-                                f"Imported **{vis_code_input}**: {added_athletes} new athlete(s), "
+                                f"Imported **{vis_code_input}** as Visiting Team: {added_athletes} new athlete(s), "
                                 f"{added_entries} meet entry/entries added"
                                 + (f" ({skipped_unmapped} non-MIAA event # skipped)." if skipped_unmapped else ".")
                             )
@@ -1277,7 +1411,7 @@ def render_meet_center_view(
                 options=["Manual / Entry Heat & Lane", "Dual-Meet Odd / Even Lanes", "Center-Out (All Lanes)"],
                 key=f"seeding_mode_{selected_meet.id}",
             )
-            default_odd_idx = teams.index(selected_team) if selected_team in teams else 0
+            default_odd_idx = teams.index(cfg_odd_team) if (cfg_odd_team and cfg_odd_team in teams) else 0
             odd_team = sm2.selectbox(
                 "Odd Lanes Team (1, 3, 5...)",
                 options=teams,
@@ -1287,10 +1421,15 @@ def render_meet_center_view(
                 key=f"odd_lanes_team_{selected_meet.id}",
             )
             even_candidates = [t for t in teams if t.id != odd_team.id] or teams
+            default_even_idx = (
+                even_candidates.index(cfg_even_team)
+                if (cfg_even_team and cfg_even_team in even_candidates)
+                else 0
+            )
             even_team = sm3.selectbox(
                 "Even Lanes Team (2, 4, 6...)",
                 options=even_candidates,
-                index=0,
+                index=default_even_idx,
                 disabled=(seeding_mode != "Dual-Meet Odd / Even Lanes"),
                 format_func=lambda t: f"{t.code} — {t.name}",
                 key=f"even_lanes_team_{selected_meet.id}",
@@ -1506,8 +1645,8 @@ def render_meet_center_view(
             current_seeding_mode = st.session_state.get(
                 f"seeding_mode_{selected_meet.id}", "Manual / Entry Heat & Lane"
             )
-            current_odd_team = st.session_state.get(f"odd_lanes_team_{selected_meet.id}", selected_team)
-            current_even_team = st.session_state.get(f"even_lanes_team_{selected_meet.id}", None)
+            current_odd_team = st.session_state.get(f"odd_lanes_team_{selected_meet.id}", cfg_odd_team)
+            current_even_team = st.session_state.get(f"even_lanes_team_{selected_meet.id}", cfg_even_team)
             ev_seeded_rows = _get_seeded_rows_for_event(
                 active_ev.code,
                 seeding_mode=current_seeding_mode,
@@ -2080,13 +2219,13 @@ def render_meet_center_view(
             rep_seeding_mode = st.session_state.get(
                 f"seeding_mode_{selected_meet.id}", "Manual / Entry Heat & Lane"
             )
-            rep_odd_team = st.session_state.get(f"odd_lanes_team_{selected_meet.id}", selected_team)
-            rep_even_team = st.session_state.get(f"even_lanes_team_{selected_meet.id}", None)
+            rep_odd_team = st.session_state.get(f"odd_lanes_team_{selected_meet.id}", cfg_odd_team)
+            rep_even_team = st.session_state.get(f"even_lanes_team_{selected_meet.id}", cfg_even_team)
             rep_odd_id = rep_odd_team.id if rep_odd_team is not None else None
             rep_even_id = rep_even_team.id if rep_even_team is not None else None
 
-            home_team_obj = rep_odd_team or selected_team or (teams[0] if teams else None)
-            away_team_obj = rep_even_team or next(
+            home_team_obj = home_team_cfg or selected_team or (teams[0] if teams else None)
+            away_team_obj = away_team_cfg or next(
                 (t for t in teams if home_team_obj and t.id != home_team_obj.id), home_team_obj
             )
             home_code = home_team_obj.code if home_team_obj else "HOME"
@@ -2104,6 +2243,12 @@ def render_meet_center_view(
             }
 
             st.subheader("Official Score Sheets & Result Exports")
+            if home_team_obj and away_team_obj:
+                st.caption(
+                    f"**Home Team:** {home_code} ({home_name}) — {home_lanes_parity} · "
+                    f"**Visiting Team:** {away_code} ({away_name}) — {away_lanes_parity}"
+                )
+
             d1, d2, d3, d4 = st.columns(4)
             d1.download_button(
                 "Download Boys 1-Page Report (HTML)",
@@ -2134,7 +2279,7 @@ def render_meet_center_view(
                 data=export_hytek_sdif_results(
                     meet_name=selected_meet.name,
                     meet_date=selected_meet.meet_date,
-                    host_team_code=selected_team.code if selected_team else "GAR",
+                    host_team_code=home_code,
                     scored_rows=all_scored,
                 ),
                 file_name=f"meet_{selected_meet.id}_results.sd3",
