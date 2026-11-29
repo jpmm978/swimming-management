@@ -727,6 +727,7 @@ def render_dual_meet_combined_scoresheet_html(
     lane_count: int,
     candidates: list[EntryCandidate],
     scored_rows: list[ScoredPerformance],
+    home_lanes_parity: str = "odd",
     seeding_mode: str = "Dual-Meet Odd / Even Lanes",
     odd_team_id: Optional[int] = None,
     even_team_id: Optional[int] = None,
@@ -736,6 +737,7 @@ def render_dual_meet_combined_scoresheet_html(
     """Renders a 1-page side-by-side Dual Meet Official Score Sheet matching standard MIAA/NFHS deck sheets."""
     target_gender = "B" if gender_label.lower().startswith("b") else "G"
     meet_title_gender = "MENS DUAL MEET" if target_gender == "B" else "WOMENS DUAL MEET"
+    home_uses_even = home_lanes_parity.strip().lower().startswith("e")
 
     gender_events = [ev for ev in MIAA_STANDARD_EVENTS if ev.gender == target_gender]
     scored_by_entry = {s.entry_id: s for s in scored_rows}
@@ -751,6 +753,8 @@ def render_dual_meet_combined_scoresheet_html(
 
     odd_lanes = [ln for ln in range(1, lane_count + 1) if ln % 2 == 1]
     even_lanes = [ln for ln in range(2, lane_count + 1) if ln % 2 == 0]
+    home_lanes = even_lanes if home_uses_even else odd_lanes
+    away_lanes = odd_lanes if home_uses_even else even_lanes
 
     home_running = Decimal("0.00")
     away_running = Decimal("0.00")
@@ -812,14 +816,14 @@ def render_dual_meet_combined_scoresheet_html(
         away_ev_cands = [c for c in ev_cands if c.team_code == away_team_code]
 
         home_slots: list[tuple[int, Optional[EntryCandidate]]] = []
-        for idx, ln in enumerate(odd_lanes):
+        for idx, ln in enumerate(home_lanes):
             c_match = by_lane.get(ln)
             if c_match is None and not by_lane and idx < len(home_ev_cands):
                 c_match = home_ev_cands[idx]
             home_slots.append((ln, c_match))
 
         away_slots: list[tuple[int, Optional[EntryCandidate]]] = []
-        for idx, ln in enumerate(even_lanes):
+        for idx, ln in enumerate(away_lanes):
             c_match = by_lane.get(ln)
             if c_match is None and not by_lane and idx < len(away_ev_cands):
                 c_match = away_ev_cands[idx]
