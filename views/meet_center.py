@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+import pandas as pd
 from sqlalchemy import select
 import streamlit as st
 
@@ -410,17 +411,26 @@ def render_meet_center_view(
                     default_heat = (idx // max(1, selected_meet.lane_count)) + 1
                     default_lane = (idx % max(1, selected_meet.lane_count)) + 1
 
-                    heat_val = ov.get(
-                        "heat",
-                        getattr(db_e, "heat_number", None)
-                        if db_e is not None and getattr(db_e, "heat_number", None) is not None
-                        else default_heat,
+                    heat_val = int(
+                        ov.get(
+                            "heat",
+                            getattr(db_e, "heat_number", None)
+                            if db_e is not None and getattr(db_e, "heat_number", None) is not None
+                            else default_heat,
+                        )
                     )
-                    lane_val = ov.get(
-                        "lane",
-                        getattr(db_e, "lane_number", None)
-                        if db_e is not None and getattr(db_e, "lane_number", None) is not None
-                        else default_lane,
+                    lane_val = int(
+                        ov.get(
+                            "lane",
+                            getattr(db_e, "lane_number", None)
+                            if db_e is not None and getattr(db_e, "lane_number", None) is not None
+                            else default_lane,
+                        )
+                    )
+                    exh_val = (
+                        bool(db_e.is_exhibition)
+                        if db_e is not None
+                        else (bool(c.is_exhibition) or heat_val != 1)
                     )
                     rows.append(
                         {
@@ -428,12 +438,12 @@ def render_meet_center_view(
                             "athlete_id": c.athlete_id,
                             "team_id": c.team_id,
                             "is_relay": c.is_relay,
-                            "heat": int(heat_val),
-                            "lane": int(lane_val),
+                            "heat": heat_val,
+                            "lane": lane_val,
                             "team_code": c.team_code,
                             "athlete_name": c.athlete_name,
                             "seed_time": format_time_ms(c.seed_time_ms),
-                            "is_exhibition": bool(db_e.is_exhibition) if db_e is not None else bool(c.is_exhibition),
+                            "is_exhibition": exh_val,
                         }
                     )
                 rows.sort(key=lambda item: (int(item["heat"]), int(item["lane"])))
@@ -490,6 +500,7 @@ def render_meet_center_view(
                         format_func=lambda t: "All Teams (Eligible Gender)" if t is None else f"{t.code} — {t.name}",
                         key=f"lane_builder_team_filter_{selected_meet.id}",
                     )
+                    default_exh_for_heat = lane_heat != 1
 
                     def _ev_gender_ok(ath: Athlete) -> bool:
                         if ath.gender is None or ath.gender == "X":
@@ -535,11 +546,15 @@ def render_meet_center_view(
                         ind_c, tot_c = _athlete_event_counts(a.id)
                         return f"{a.last_name}, {a.first_name} ({t_cd} · {ind_c}/2 ind, {tot_c}/4 tot)"
 
+                    heat_note = (
+                        " (Heat 2+ defaults to **EXH** automatically)"
+                        if default_exh_for_heat
+                        else ""
+                    )
                     st.caption(
-                        f"Assign swimmers to lanes for **#{lane_ev.event_number} · {lane_ev.name} — Heat {lane_heat}**, then click **Save Heat Lane Assignments**:"
+                        f"Assign swimmers to lanes for **#{lane_ev.event_number} · {lane_ev.name} — Heat {lane_heat}**{heat_note}, then click **Save Heat Lane Assignments**:"
                     )
 
-                    # Batch form: changing lane dropdowns/seeds/EXH does zero DB queries until submitted
                     with st.form(key=f"lane_builder_form_{selected_meet.id}_{lane_ev.code}_h{lane_heat}"):
                         lb_hdr = st.columns([0.7, 2.7, 1.1, 0.7])
                         lb_hdr[0].caption("Lane")
@@ -557,7 +572,11 @@ def render_meet_center_view(
                                 else 0
                             )
                             default_seed = cur_slot["seed_time"] if cur_slot else "NT"
-                            default_exh = bool(cur_slot["is_exhibition"]) if cur_slot else False
+                            default_exh = (
+                                bool(cur_slot["is_exhibition"])
+                                if cur_slot
+                                else default_exh_for_heat
+                            )
 
                             lc = st.columns([0.7, 2.7, 1.1, 0.7])
                             lc[0].markdown(f"**Lane {ln}**")
@@ -596,7 +615,6 @@ def render_meet_center_view(
                             updated_slots: list[tuple[int, int, int]] = []
                             removed_eids: list[int] = []
 
-                            # Single transaction for all lane additions, updates, and removals
                             with repo.session() as session:
                                 ev_db_entries = list(
                                     session.scalars(
@@ -634,6 +652,7 @@ def render_meet_center_view(
 
                                 for ln, (ath_obj, seed_txt, is_exh_flag) in lane_selections.items():
                                     prev_slot = heat_lane_existing.get(ln)
+                                    effective_exh = bool(is_exh_flag or lane_heat != 1)
                                     if ath_obj is None:
                                         if prev_slot is not None:
                                             _delete_entry_and_result(int(prev_slot["entry_id"]))
@@ -651,7 +670,7 @@ def render_meet_center_view(
                                         )
                                         if existing_ath_entry is not None:
                                             existing_ath_entry.team_id = resolved_team_id
-                                            existing_ath_entry.is_exhibition = is_exh_flag
+                                            existing_ath_entry.is_exhibition = effective_exh
                                             existing_ath_entry.seed_time_ms = seed_ms_val
                                             if hasattr(existing_ath_entry, "heat_number"):
                                                 existing_ath_entry.heat_number = lane_heat
@@ -665,7 +684,7 @@ def render_meet_center_view(
                                                 athlete_id=ath_obj.id,
                                                 event_code=lane_ev.code,
                                                 is_relay=False,
-                                                is_exhibition=is_exh_flag,
+                                                is_exhibition=effective_exh,
                                                 seed_time_ms=seed_ms_val,
                                             )
                                             if hasattr(new_ent, "heat_number"):
@@ -744,7 +763,7 @@ def render_meet_center_view(
                         selected_event_lanes: dict[str, int] = {}
                         checked_indiv_events: list[str] = []
 
-                        st.markdown("**Check individual events and enter Heat & Lane directly on each row:**")
+                        st.markdown("**Check individual events and enter Heat & Lane directly on each row (Heat 2+ defaults to EXH):**")
                         hdr_cols = st.columns([2.2, 0.75, 0.75, 1.05, 0.65, 0.65])
                         hdr_cols[0].caption("Event")
                         hdr_cols[1].caption("Heat")
@@ -799,17 +818,22 @@ def render_meet_center_view(
                                 key=f"seed_ind_{selected_meet.id}_{matrix_athlete.id}_{ev.code}",
                                 label_visibility="collapsed",
                             )
+                            default_row_exh = (
+                                existing_entry.is_exhibition
+                                if existing_entry
+                                else (heat_val != 1)
+                            )
                             is_ev_exh = r_cols[4].checkbox(
                                 "EXH",
-                                value=existing_entry.is_exhibition if existing_entry else False,
+                                value=default_row_exh,
                                 disabled=not is_checked,
-                                key=f"exh_ind_{selected_meet.id}_{matrix_athlete.id}_{ev.code}",
+                                key=f"exh_ind_{selected_meet.id}_{matrix_athlete.id}_{ev.code}_h{heat_val}",
                             )
                             r_cols[5].caption("Diving" if ev.is_diving else "Swim")
                             if is_checked and not already_in:
                                 checked_indiv_events.append(ev.code)
                                 selected_event_seeds[ev.code] = seed_val
-                                selected_event_exh[ev.code] = is_ev_exh
+                                selected_event_exh[ev.code] = bool(is_ev_exh or heat_val != 1)
                                 selected_event_heats[ev.code] = heat_val
                                 selected_event_lanes[ev.code] = lane_val
 
@@ -838,7 +862,7 @@ def render_meet_center_view(
                                             athlete_id=matrix_athlete.id,
                                             event_code=ev_code,
                                             is_relay=False,
-                                            is_exhibition=selected_event_exh.get(ev_code, False),
+                                            is_exhibition=bool(selected_event_exh.get(ev_code, False) or h_num != 1),
                                             seed_time_ms=(
                                                 None
                                                 if ev_spec.is_diving
@@ -1136,6 +1160,7 @@ def render_meet_center_view(
                                         h_num = (idx_in_ev // max(1, selected_meet.lane_count)) + 1
                                         l_num = (idx_in_ev % max(1, selected_meet.lane_count)) + 1
                                         event_entry_counts[mapped_ev.code] = idx_in_ev + 1
+                                        auto_exh_flag = h_num != 1
 
                                         new_imp_ent = Entry(
                                             meet_id=selected_meet.id,
@@ -1143,7 +1168,7 @@ def render_meet_center_view(
                                             athlete_id=ath.id,
                                             event_code=mapped_ev.code,
                                             is_relay=mapped_ev.is_relay,
-                                            is_exhibition=False,
+                                            is_exhibition=auto_exh_flag,
                                             seed_time_ms=(
                                                 None if mapped_ev.is_diving else ent_row.seed_time_ms
                                             ),
@@ -1222,7 +1247,6 @@ def render_meet_center_view(
                 odd_team_id=odd_team.id,
                 even_team_id=even_team.id,
             )
-            db_entry_by_id = {e.id: e for e in db_entries if e.event_code == ev_filter.code}
 
             if seeded:
                 heat_numbers = sorted({int(r["heat"]) for r in seeded})
@@ -1241,125 +1265,132 @@ def render_meet_center_view(
                 st.dataframe(display_seeded, width="stretch", hide_index=True)
 
                 if active_user and not selected_meet.is_locked:
-                    with st.expander("Edit or Remove Saved Entry (EXH, Heat, Lane, Seed Time)", expanded=False):
-                        target_row = st.selectbox(
-                            "Select Saved Entry in Event",
-                            options=seeded,
-                            format_func=lambda r: (
-                                f"Heat {r['heat']} · Lane {r['lane']} — "
-                                f"{r['team_code']} {r['athlete_name']} "
-                                f"({'EXH · ' if r['is_exhibition'] else ''}Seed: {r['seed_time']})"
-                            ),
-                            key=f"edit_entry_sel_{selected_meet.id}_{ev_filter.code}",
+                    with st.expander("Batch Edit or Remove Saved Entries (Heat, Lane, Seed Time, EXH)", expanded=False):
+                        st.caption(
+                            "Edit Heat, Lane, Seed Time, or EXH directly in the table, or check **Remove** on rows to delete."
                         )
-                        eid = int(target_row["entry_id"])
-                        db_target = db_entry_by_id.get(eid)
-
-                        ed1, ed2, ed3, ed4 = st.columns([1.0, 1.0, 1.2, 1.0])
-                        new_heat = int(
-                            ed1.number_input(
-                                "Heat",
-                                min_value=1,
-                                max_value=12,
-                                value=int(target_row["heat"]),
-                                key=f"edit_heat_{selected_meet.id}_{ev_filter.code}_{eid}",
-                            )
-                        )
-                        new_lane = int(
-                            ed2.number_input(
-                                "Lane",
-                                min_value=1,
-                                max_value=selected_meet.lane_count,
-                                value=int(target_row["lane"]),
-                                key=f"edit_lane_{selected_meet.id}_{ev_filter.code}_{eid}",
-                            )
-                        )
-                        default_seed_str = (
-                            ""
-                            if ev_filter.is_diving
-                            else (
-                                format_time_ms(db_target.seed_time_ms)
-                                if (db_target and db_target.seed_time_ms)
-                                else "NT"
-                            )
-                        )
-                        new_seed_str = ed3.text_input(
-                            "Seed Time",
-                            value=default_seed_str,
-                            disabled=ev_filter.is_diving,
-                            key=f"edit_seed_{selected_meet.id}_{ev_filter.code}_{eid}",
-                        )
-                        new_exh = ed4.checkbox(
-                            "Exhibition (EXH)",
-                            value=bool(target_row["is_exhibition"]),
-                            key=f"edit_exh_{selected_meet.id}_{ev_filter.code}_{eid}",
+                        batch_df_source = pd.DataFrame(
+                            [
+                                {
+                                    "entry_id": int(r["entry_id"]),
+                                    "Team": r["team_code"],
+                                    "Athlete / Relay": r["athlete_name"],
+                                    "Heat": int(r["heat"]),
+                                    "Lane": int(r["lane"]),
+                                    "Seed Time": r["seed_time"],
+                                    "EXH": bool(r["is_exhibition"]) or int(r["heat"]) != 1,
+                                    "Remove": False,
+                                }
+                                for r in seeded
+                            ]
                         )
 
-                        btn_save_col, btn_del_col = st.columns([1.2, 1.0])
-                        if btn_save_col.button(
-                            "Save Entry Changes",
-                            type="primary",
-                            key=f"save_entry_edits_{ev_filter.code}_{eid}",
-                        ):
-                            heat_lane_overrides[eid] = {"heat": new_heat, "lane": new_lane}
+                        with st.form(key=f"batch_entry_editor_form_{selected_meet.id}_{ev_filter.code}"):
+                            edited_df = st.data_editor(
+                                batch_df_source,
+                                hide_index=True,
+                                width="stretch",
+                                disabled=["entry_id", "Team", "Athlete / Relay"],
+                                column_config={
+                                    "entry_id": st.column_config.NumberColumn("ID", width="small"),
+                                    "Heat": st.column_config.NumberColumn("Heat", min_value=1, max_value=12, step=1),
+                                    "Lane": st.column_config.NumberColumn(
+                                        "Lane", min_value=1, max_value=selected_meet.lane_count, step=1
+                                    ),
+                                    "Seed Time": st.column_config.TextColumn("Seed Time"),
+                                    "EXH": st.column_config.CheckboxColumn("EXH"),
+                                    "Remove": st.column_config.CheckboxColumn("Remove"),
+                                },
+                                key=f"batch_entry_editor_{selected_meet.id}_{ev_filter.code}",
+                            )
+                            submitted_batch_edits = st.form_submit_button(
+                                "Apply Batch Entry Edits",
+                                type="primary",
+                            )
+
+                        if submitted_batch_edits:
+                            removed_ids: list[int] = []
+                            updated_count = 0
+
                             with repo.session() as session:
-                                db_entry = session.get(Entry, eid)
-                                if db_entry is not None:
-                                    db_entry.is_exhibition = new_exh
-                                    if not ev_filter.is_diving:
-                                        db_entry.seed_time_ms = parse_time_to_ms(new_seed_str)
-                                    if hasattr(db_entry, "heat_number"):
-                                        db_entry.heat_number = new_heat
-                                    if hasattr(db_entry, "lane_number"):
-                                        db_entry.lane_number = new_lane
-                                    session.commit()
-                            st.success(
-                                f"Updated {target_row['athlete_name']} — "
-                                f"Heat {new_heat}, Lane {new_lane}, "
-                                f"{'EXH' if new_exh else 'Scoring'}."
-                            )
-                            st.rerun()
-
-                        if btn_del_col.button(
-                            "Remove Entry from Event",
-                            key=f"remove_entry_btn_{ev_filter.code}_{eid}",
-                        ):
-                            heat_lane_overrides.pop(eid, None)
-                            jd_overrides.pop(eid, None)
-                            place_overrides.pop(eid, None)
-                            points_overrides.pop(eid, None)
-                            decision_notes_overrides.pop(eid, None)
-                            with repo.session() as session:
-                                existing_res = session.scalar(
-                                    select(OfficialResult).where(
-                                        OfficialResult.meet_id == selected_meet.id,
-                                        OfficialResult.entry_id == eid,
-                                    )
+                                ev_db_map = {
+                                    e.id: e
+                                    for e in session.scalars(
+                                        select(Entry).where(
+                                            Entry.meet_id == selected_meet.id,
+                                            Entry.event_code == ev_filter.code,
+                                        )
+                                    ).all()
+                                }
+                                target_eids = [int(row["entry_id"]) for _, row in edited_df.iterrows()]
+                                res_map = (
+                                    {
+                                        res.entry_id: res
+                                        for res in session.scalars(
+                                            select(OfficialResult).where(
+                                                OfficialResult.meet_id == selected_meet.id,
+                                                OfficialResult.entry_id.in_(target_eids),
+                                            )
+                                        ).all()
+                                    }
+                                    if target_eids
+                                    else {}
                                 )
-                                if existing_res is not None:
-                                    session.delete(existing_res)
-                                    session.flush()
 
-                                db_entry = session.get(Entry, eid)
-                                if db_entry is not None:
-                                    session.delete(db_entry)
+                                for _, row in edited_df.iterrows():
+                                    eid = int(row["entry_id"])
+                                    should_remove = bool(row["Remove"])
+                                    if should_remove:
+                                        res_obj = res_map.pop(eid, None)
+                                        if res_obj is not None:
+                                            session.delete(res_obj)
+                                        ent_obj = ev_db_map.get(eid)
+                                        if ent_obj is not None:
+                                            session.delete(ent_obj)
+                                        repo.record_audit(
+                                            session,
+                                            action="meet.entry_removed",
+                                            entity_type="entry",
+                                            entity_id=eid,
+                                            org_id=selected_meet.host_org_id,
+                                            actor_user_id=active_user.id,
+                                            details={
+                                                "meet_id": selected_meet.id,
+                                                "event_code": ev_filter.code,
+                                                "athlete_name": str(row["Athlete / Relay"]),
+                                            },
+                                        )
+                                        removed_ids.append(eid)
+                                        continue
 
-                                repo.record_audit(
-                                    session,
-                                    action="meet.entry_removed",
-                                    entity_type="entry",
-                                    entity_id=eid,
-                                    org_id=selected_meet.host_org_id,
-                                    actor_user_id=active_user.id,
-                                    details={
-                                        "meet_id": selected_meet.id,
-                                        "event_code": ev_filter.code,
-                                        "athlete_name": target_row["athlete_name"],
-                                    },
-                                )
+                                    new_h = max(1, min(12, int(row["Heat"])))
+                                    new_l = max(1, min(selected_meet.lane_count, int(row["Lane"])))
+                                    new_exh = bool(row["EXH"]) or (new_h != 1)
+                                    new_seed_str = str(row["Seed Time"] or "NT").strip()
+
+                                    heat_lane_overrides[eid] = {"heat": new_h, "lane": new_l}
+                                    ent_obj = ev_db_map.get(eid)
+                                    if ent_obj is not None:
+                                        ent_obj.is_exhibition = new_exh
+                                        if not ev_filter.is_diving:
+                                            ent_obj.seed_time_ms = parse_time_to_ms(new_seed_str)
+                                        if hasattr(ent_obj, "heat_number"):
+                                            ent_obj.heat_number = new_h
+                                        if hasattr(ent_obj, "lane_number"):
+                                            ent_obj.lane_number = new_l
+                                    updated_count += 1
+
                                 session.commit()
+
+                            for r_eid in removed_ids:
+                                heat_lane_overrides.pop(r_eid, None)
+                                jd_overrides.pop(r_eid, None)
+                                place_overrides.pop(r_eid, None)
+                                points_overrides.pop(r_eid, None)
+                                decision_notes_overrides.pop(r_eid, None)
+
                             st.success(
-                                f"Removed {target_row['athlete_name']} from #{ev_filter.event_number} · {ev_filter.name}."
+                                f"Batch saved: {updated_count} entry/entries updated · {len(removed_ids)} removed."
                             )
                             st.rerun()
             else:
