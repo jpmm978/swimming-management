@@ -362,11 +362,15 @@ def render_meet_center_view(
 
                     heat_val = ov.get(
                         "heat",
-                        getattr(db_e, "heat_number", None) if db_e is not None and getattr(db_e, "heat_number", None) is not None else default_heat,
+                        getattr(db_e, "heat_number", None)
+                        if db_e is not None and getattr(db_e, "heat_number", None) is not None
+                        else default_heat,
                     )
                     lane_val = ov.get(
                         "lane",
-                        getattr(db_e, "lane_number", None) if db_e is not None and getattr(db_e, "lane_number", None) is not None else default_lane,
+                        getattr(db_e, "lane_number", None)
+                        if db_e is not None and getattr(db_e, "lane_number", None) is not None
+                        else default_lane,
                     )
                     rows.append(
                         {
@@ -717,6 +721,168 @@ def render_meet_center_view(
                                     "(assigned to its own lane)."
                                 )
                                 st.rerun()
+
+                with st.expander("3. Import Visiting Team Roster & Entries (.hy3 / .cl2)", expanded=False):
+                    from importers.hytek_entries_importer import parse_hy3_or_cl2_entries
+
+                    hy_file = st.file_uploader(
+                        "Upload HY-TEK Meet Entries File (.hy3 or .cl2)",
+                        type=["hy3", "cl2", "sd3", "txt"],
+                        key=f"hytek_entry_upload_{selected_meet.id}",
+                    )
+                    if hy_file is not None:
+                        raw_upload = hy_file.getvalue().decode("utf-8", errors="replace")
+                        parsed_hy = parse_hy3_or_cl2_entries(raw_upload)
+                        total_hy_entries = sum(len(s.entries) for s in parsed_hy.swimmers)
+                        st.info(
+                            f"Detected **{parsed_hy.format_type}** · Team: **{parsed_hy.team_code or 'VIS'}** "
+                            f"({parsed_hy.team_name or 'Visiting Team'}) · "
+                            f"**{len(parsed_hy.swimmers)}** swimmers · **{total_hy_entries}** event entries."
+                        )
+
+                        ev_by_num = {ev.event_number: ev for ev in MIAA_STANDARD_EVENTS}
+                        vis_code_input = (
+                            st.text_input(
+                                "Visiting Team Code",
+                                value=parsed_hy.team_code or "VIS",
+                                max_chars=8,
+                                key=f"hy_vis_code_{selected_meet.id}",
+                            )
+                            .strip()
+                            .upper()
+                        )
+                        vis_name_input = st.text_input(
+                            "Visiting Team Name",
+                            value=parsed_hy.team_name or f"{vis_code_input} Swim Team",
+                            key=f"hy_vis_name_{selected_meet.id}",
+                        ).strip()
+
+                        if st.button(
+                            "Import Visiting Team & Entries into Meet",
+                            type="primary",
+                            key=f"hy_import_btn_{selected_meet.id}",
+                        ):
+                            added_athletes = 0
+                            added_entries = 0
+                            skipped_unmapped = 0
+                            imported_slots: list[tuple[int, int, int]] = []
+
+                            with repo.session() as session:
+                                vis_team = session.scalar(select(Team).where(Team.code == vis_code_input))
+                                if vis_team is None:
+                                    vis_team = Team(
+                                        org_id=selected_meet.host_org_id,
+                                        code=vis_code_input,
+                                        name=vis_name_input or vis_code_input,
+                                        is_active=True,
+                                    )
+                                    session.add(vis_team)
+                                    session.flush()
+
+                                existing_athletes = list(session.scalars(select(Athlete)).all())
+                                ath_lookup = {
+                                    (
+                                        a.last_name.strip().lower(),
+                                        a.first_name.strip().lower(),
+                                        a.birth_date,
+                                    ): a
+                                    for a in existing_athletes
+                                }
+                                existing_roster_ids = {
+                                    sr.athlete_id
+                                    for sr in session.scalars(
+                                        select(SeasonRoster).where(
+                                            SeasonRoster.season_id == selected_meet.season_id,
+                                            SeasonRoster.team_id == vis_team.id,
+                                        )
+                                    ).all()
+                                }
+                                existing_meet_entries = list(
+                                    session.scalars(select(Entry).where(Entry.meet_id == selected_meet.id)).all()
+                                )
+                                existing_entry_keys = {
+                                    (e.athlete_id, e.event_code) for e in existing_meet_entries
+                                }
+                                event_entry_counts: dict[str, int] = {}
+                                for e in existing_meet_entries:
+                                    event_entry_counts[e.event_code] = event_entry_counts.get(e.event_code, 0) + 1
+
+                                for sw in parsed_hy.swimmers:
+                                    key = (
+                                        sw.last_name.strip().lower(),
+                                        sw.first_name.strip().lower(),
+                                        sw.birth_date,
+                                    )
+                                    ath = ath_lookup.get(key)
+                                    if ath is None:
+                                        ath = Athlete(
+                                            first_name=sw.first_name or "Swimmer",
+                                            last_name=sw.last_name or "Unknown",
+                                            gender=sw.gender,
+                                            birth_date=sw.birth_date,
+                                            is_active=True,
+                                        )
+                                        session.add(ath)
+                                        session.flush()
+                                        ath_lookup[key] = ath
+                                        added_athletes += 1
+
+                                    if ath.id not in existing_roster_ids:
+                                        session.add(
+                                            SeasonRoster(
+                                                season_id=selected_meet.season_id,
+                                                team_id=vis_team.id,
+                                                athlete_id=ath.id,
+                                                status="active",
+                                            )
+                                        )
+                                        existing_roster_ids.add(ath.id)
+
+                                    for ent_row in sw.entries:
+                                        mapped_ev = ev_by_num.get(ent_row.event_num) if ent_row.event_num else None
+                                        if mapped_ev is None:
+                                            skipped_unmapped += 1
+                                            continue
+                                        if (ath.id, mapped_ev.code) in existing_entry_keys:
+                                            continue
+
+                                        idx_in_ev = event_entry_counts.get(mapped_ev.code, 0)
+                                        h_num = (idx_in_ev // max(1, selected_meet.lane_count)) + 1
+                                        l_num = (idx_in_ev % max(1, selected_meet.lane_count)) + 1
+                                        event_entry_counts[mapped_ev.code] = idx_in_ev + 1
+
+                                        new_imp_ent = Entry(
+                                            meet_id=selected_meet.id,
+                                            team_id=vis_team.id,
+                                            athlete_id=ath.id,
+                                            event_code=mapped_ev.code,
+                                            is_relay=mapped_ev.is_relay,
+                                            is_exhibition=False,
+                                            seed_time_ms=(
+                                                None if mapped_ev.is_diving else ent_row.seed_time_ms
+                                            ),
+                                        )
+                                        if hasattr(new_imp_ent, "heat_number"):
+                                            new_imp_ent.heat_number = h_num
+                                        if hasattr(new_imp_ent, "lane_number"):
+                                            new_imp_ent.lane_number = l_num
+                                        session.add(new_imp_ent)
+                                        session.flush()
+                                        imported_slots.append((new_imp_ent.id, h_num, l_num))
+                                        existing_entry_keys.add((ath.id, mapped_ev.code))
+                                        added_entries += 1
+
+                                session.commit()
+
+                            for eid_imp, h_num, l_num in imported_slots:
+                                heat_lane_overrides[eid_imp] = {"heat": h_num, "lane": l_num}
+
+                            st.success(
+                                f"Imported **{vis_code_input}**: {added_athletes} new athlete(s), "
+                                f"{added_entries} meet entry/entries added"
+                                + (f" ({skipped_unmapped} non-MIAA event # skipped)." if skipped_unmapped else ".")
+                            )
+                            st.rerun()
 
             violations = validate_nfhs_entries(candidates, lane_count=selected_meet.lane_count)
             relay_notices = get_relay_seeding_notices(candidates)
