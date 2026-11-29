@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select
 import streamlit as st
@@ -95,6 +95,48 @@ def _render_gender_scoreboard(
             f"</div>",
             unsafe_allow_html=True,
         )
+
+
+def _apply_points_and_notes(
+    scored_list: list[ScoredPerformance],
+    *,
+    points_overrides: dict[int, Decimal],
+    decision_notes_overrides: dict[int, str],
+) -> list[ScoredPerformance]:
+    """Applies explicit point overrides and attaches any saved official notes."""
+    adjusted: list[ScoredPerformance] = []
+    for s in scored_list:
+        note_parts: list[str] = []
+        if s.decision_note:
+            note_parts.append(s.decision_note)
+
+        pts_val = s.points
+        if s.entry_id in points_overrides:
+            pts_val = points_overrides[s.entry_id]
+            note_parts.append(f"Points override ({pts_val:.2f} pts)")
+
+        extra_note = decision_notes_overrides.get(s.entry_id, "").strip()
+        if extra_note and extra_note not in " · ".join(note_parts):
+            note_parts.append(extra_note)
+
+        adjusted.append(
+            ScoredPerformance(
+                entry_id=s.entry_id,
+                team_id=s.team_id,
+                team_code=s.team_code,
+                event_code=s.event_code,
+                athlete_name=s.athlete_name,
+                status=s.status,
+                is_exhibition=s.is_exhibition,
+                final_time_ms=s.final_time_ms,
+                diving_score=s.diving_score,
+                place=s.place,
+                points=pts_val,
+                is_jd=s.is_jd,
+                decision_note=" · ".join(note_parts),
+            )
+        )
+    return adjusted
 
 
 def render_meet_center_view(
@@ -257,6 +299,12 @@ def render_meet_center_view(
         )
         place_overrides: dict[int, int] = st.session_state.setdefault(
             f"place_overrides_meet_{selected_meet.id}", {}
+        )
+        points_overrides: dict[int, Decimal] = st.session_state.setdefault(
+            f"points_overrides_meet_{selected_meet.id}", {}
+        )
+        decision_notes_overrides: dict[int, str] = st.session_state.setdefault(
+            f"decision_notes_meet_{selected_meet.id}", {}
         )
 
         auto_squad_counter: dict[tuple[int, str], int] = {}
@@ -1041,6 +1089,8 @@ def render_meet_center_view(
                             heat_lane_overrides.pop(eid, None)
                             jd_overrides.pop(eid, None)
                             place_overrides.pop(eid, None)
+                            points_overrides.pop(eid, None)
+                            decision_notes_overrides.pop(eid, None)
                             with repo.session() as session:
                                 existing_res = session.scalar(
                                     select(OfficialResult).where(
@@ -1176,17 +1226,18 @@ def render_meet_center_view(
                                 else None
                             ),
                             jd_priority=jd_overrides.get(eid),
-                            place_override=(
-                                place_overrides.get(eid)
-                                if eid in place_overrides
-                                else (ex_res.place if ex_res else None)
-                            ),
+                            place_override=place_overrides.get(eid),
                         )
                     )
+                base_preview = score_event_performances(
+                    saved_perfs, is_relay=active_ev.is_relay, is_diving=active_ev.is_diving
+                )
                 preview_scored = {
                     s.entry_id: s
-                    for s in score_event_performances(
-                        saved_perfs, is_relay=active_ev.is_relay, is_diving=active_ev.is_diving
+                    for s in _apply_points_and_notes(
+                        base_preview,
+                        points_overrides=points_overrides,
+                        decision_notes_overrides=decision_notes_overrides,
                     )
                 }
 
@@ -1328,8 +1379,12 @@ def render_meet_center_view(
                             )
                         )
 
-                    scored_batch = score_event_performances(
-                        batch_perfs, is_relay=active_ev.is_relay, is_diving=active_ev.is_diving
+                    scored_batch = _apply_points_and_notes(
+                        score_event_performances(
+                            batch_perfs, is_relay=active_ev.is_relay, is_diving=active_ev.is_diving
+                        ),
+                        points_overrides=points_overrides,
+                        decision_notes_overrides=decision_notes_overrides,
                     )
 
                     force_offline = st.session_state.get("force_offline_deck_mode", False)
@@ -1423,8 +1478,8 @@ def render_meet_center_view(
                         st.rerun()
 
                 if active_user and not selected_meet.is_locked:
-                    with st.expander("Judge's Decision (JD) & Place Override", expanded=False):
-                        jd_c1, jd_c2, jd_c3, jd_c4 = st.columns([2.2, 1.0, 1.0, 1.1])
+                    with st.expander("Judge's Decision (JD), Place & Points Override", expanded=False):
+                        jd_c1, jd_c2, jd_c3, jd_c4 = st.columns([2.2, 0.9, 0.9, 1.0])
                         jd_target_row = jd_c1.selectbox(
                             "Swimmer / Relay",
                             options=ev_seeded_rows,
@@ -1446,16 +1501,31 @@ def render_meet_center_view(
                         )
                         place_ov_input = int(
                             jd_c3.number_input(
-                                "Place Override (0 = Auto)",
+                                "Place OV (0 = Auto)",
                                 min_value=0,
                                 max_value=12,
                                 value=int(place_overrides.get(jd_eid, 0)),
-                                help="Override finishing place directly (1, 2, 3...). Set 0 for automatic.",
+                                help="Override finishing place directly (1, 2, 3...). Leave 0 for automatic.",
                                 key=f"place_ov_num_{selected_meet.id}_{active_ev.code}_{jd_eid}",
                             )
                         )
-                        jd_c4.markdown("<br>", unsafe_allow_html=True)
-                        if jd_c4.button("Apply JD / Override", key=f"apply_jd_btn_{active_ev.code}_{jd_eid}"):
+                        pts_ov_str = jd_c4.text_input(
+                            "Pts Override",
+                            value=f"{points_overrides[jd_eid]:.2f}" if jd_eid in points_overrides else "",
+                            placeholder="Auto",
+                            help="Enter custom points (e.g., 0 or 4.5) to override calculated points; leave blank for auto.",
+                            key=f"pts_ov_txt_{selected_meet.id}_{active_ev.code}_{jd_eid}",
+                        ).strip()
+
+                        note_col, act_col = st.columns([3.5, 1.5])
+                        ov_reason_str = note_col.text_input(
+                            "Official Note (optional)",
+                            value=decision_notes_overrides.get(jd_eid, ""),
+                            placeholder="e.g., Officials stopped runaway team scoring / awarded points to lower team",
+                            key=f"ov_note_txt_{selected_meet.id}_{active_ev.code}_{jd_eid}",
+                        ).strip()
+                        act_col.markdown("<br>", unsafe_allow_html=True)
+                        if act_col.button("Apply Override", key=f"apply_jd_btn_{active_ev.code}_{jd_eid}"):
                             if jd_rank_input > 0:
                                 jd_overrides[jd_eid] = jd_rank_input
                             else:
@@ -1466,7 +1536,21 @@ def render_meet_center_view(
                             else:
                                 place_overrides.pop(jd_eid, None)
 
-                            st.success(f"Updated JD / place override for {jd_target_row['athlete_name']}.")
+                            if pts_ov_str == "":
+                                points_overrides.pop(jd_eid, None)
+                            else:
+                                try:
+                                    points_overrides[jd_eid] = Decimal(pts_ov_str)
+                                except InvalidOperation:
+                                    st.error("Invalid Points Override value. Enter a number like 0, 2, or 4.5.")
+                                    st.stop()
+
+                            if ov_reason_str:
+                                decision_notes_overrides[jd_eid] = ov_reason_str
+                            else:
+                                decision_notes_overrides.pop(jd_eid, None)
+
+                            st.success(f"Updated decision / overrides for {jd_target_row['athlete_name']}.")
                             st.rerun()
 
         with tab_officials:
@@ -1519,12 +1603,10 @@ def render_meet_center_view(
                         )
                         time_ms = res.final_time_ms
                         div_score = Decimal(str(res.diving_score)) if res.diving_score is not None else None
-                        saved_place = res.place
                     else:
                         status_val = "OK"
                         time_ms = None
                         div_score = None
-                        saved_place = None
 
                     ev_perf_inputs.append(
                         PerformanceInput(
@@ -1540,19 +1622,19 @@ def render_meet_center_view(
                             final_time_ms=time_ms,
                             diving_score=div_score,
                             jd_priority=jd_overrides.get(c.entry_id),
-                            place_override=(
-                                place_overrides.get(c.entry_id)
-                                if c.entry_id in place_overrides
-                                else saved_place
-                            ),
+                            place_override=place_overrides.get(c.entry_id),
                         )
                     )
 
                 if only_scored_events and not has_any_result:
                     continue
 
-                scored_ev = score_event_performances(
-                    ev_perf_inputs, is_relay=ev.is_relay, is_diving=ev.is_diving
+                scored_ev = _apply_points_and_notes(
+                    score_event_performances(
+                        ev_perf_inputs, is_relay=ev.is_relay, is_diving=ev.is_diving
+                    ),
+                    points_overrides=points_overrides,
+                    decision_notes_overrides=decision_notes_overrides,
                 )
                 ev_team_pts: dict[str, Decimal] = {code: Decimal("0.00") for code in active_team_codes}
                 calc_rows: list[dict] = []
