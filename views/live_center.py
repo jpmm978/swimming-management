@@ -1,25 +1,44 @@
 from __future__ import annotations
 
+from decimal import Decimal
+
 from sqlalchemy import select
 import streamlit as st
 
 from core_logic.live_feed import build_live_meet_snapshot
-from core_logic.meet_engine import MIAA_STANDARD_EVENTS
+from core_logic.meet_engine import EVENT_BY_CODE, MIAA_STANDARD_EVENTS, format_time_ms
 from db.repository import MEET_OP_ROLES, OFFICIAL_ROLES, SwimRepository
 from db.schema import (
     Athlete,
+    AuditLog,
     Entry,
     Meet,
     MeetPublicationSetting,
     NameVisibilityMode,
     OfficialResult,
+    ResultState,
     RoleCode,
     Team,
     User,
 )
 
 
-def _fetch_live_snapshot(repo: SwimRepository, meet: Meet):
+def _format_public_athlete_name(athlete: Athlete | None, visibility: NameVisibilityMode) -> str:
+    if athlete is None:
+        return "Swimmer"
+    first = (athlete.first_name or "").strip()
+    last = (athlete.last_name or "").strip()
+    if visibility == NameVisibilityMode.INITIALS_ONLY:
+        fi = f"{first[0]}." if first else ""
+        li = f"{last[0]}." if last else ""
+        return f"{fi} {li}".strip() or "Swimmer"
+    if visibility == NameVisibilityMode.FIRST_LAST_INITIAL:
+        li = f"{last[0]}." if last else ""
+        return f"{first} {li}".strip() or "Swimmer"
+    return f"{first} {last}".strip() or "Swimmer"
+
+
+def _fetch_live_context(repo: SwimRepository, meet: Meet) -> dict:
     with repo.session() as session:
         pub = session.scalar(
             select(MeetPublicationSetting).where(MeetPublicationSetting.meet_id == meet.id)
@@ -28,15 +47,91 @@ def _fetch_live_snapshot(repo: SwimRepository, meet: Meet):
         show_prelim = pub.show_preliminary_results if pub else True
         visibility = pub.name_visibility if pub else NameVisibilityMode.FULL_NAME
 
-        stmt = (
-            select(OfficialResult, Entry, Team, Athlete)
-            .join(Entry, Entry.id == OfficialResult.entry_id)
-            .join(Team, Team.id == Entry.team_id)
-            .outerjoin(Athlete, Athlete.id == Entry.athlete_id)
-            .where(OfficialResult.meet_id == meet.id)
+        teams = list(session.scalars(select(Team).where(Team.is_active.is_(True)).order_by(Team.code)).all())
+        team_map = {t.id: t for t in teams}
+
+        entries = list(
+            session.scalars(select(Entry).where(Entry.meet_id == meet.id).order_by(Entry.id)).all()
         )
+        results_by_entry = {
+            r.entry_id: r
+            for r in session.scalars(select(OfficialResult).where(OfficialResult.meet_id == meet.id)).all()
+        }
+
+        entry_id_strs = [str(e.id) for e in entries]
+        relay_logs = (
+            list(
+                session.scalars(
+                    select(AuditLog)
+                    .where(
+                        AuditLog.action == "meet.relay_squad_saved",
+                        AuditLog.entity_type == "entry",
+                        AuditLog.entity_id.in_(entry_id_strs),
+                    )
+                    .order_by(AuditLog.id)
+                ).all()
+            )
+            if entry_id_strs
+            else []
+        )
+
+        relay_meta_by_entry: dict[int, dict] = {}
+        relay_member_ids_all: set[int] = set()
+        for log in relay_logs:
+            if log.entity_id and log.entity_id.isdigit():
+                details = log.details or {}
+                if details.get("meet_id") == meet.id:
+                    m_ids = [int(mid) for mid in details.get("member_ids", [])]
+                    relay_meta_by_entry[int(log.entity_id)] = {
+                        "squad": details.get("squad", "A"),
+                        "member_ids": m_ids,
+                    }
+                    relay_member_ids_all.update(m_ids)
+
+        relevant_athlete_ids = {
+            e.athlete_id for e in entries if e.athlete_id is not None
+        } | relay_member_ids_all
+
+        athletes = (
+            list(
+                session.scalars(
+                    select(Athlete)
+                    .where(Athlete.id.in_(relevant_athlete_ids))
+                    .order_by(Athlete.last_name, Athlete.first_name)
+                ).all()
+            )
+            if relevant_athlete_ids
+            else []
+        )
+        athlete_map = {a.id: a for a in athletes}
+
+        # Prior best times across other meets for PB / drop badges
+        best_prior_ms: dict[tuple[int, str], int] = {}
+        if relevant_athlete_ids:
+            prior_rows = session.execute(
+                select(Entry.athlete_id, Entry.event_code, OfficialResult.final_time_ms)
+                .join(OfficialResult, OfficialResult.entry_id == Entry.id)
+                .where(
+                    Entry.athlete_id.in_(relevant_athlete_ids),
+                    Entry.meet_id != meet.id,
+                    OfficialResult.final_time_ms.is_not(None),
+                    OfficialResult.final_time_ms > 0,
+                    OfficialResult.state.notin_([ResultState.DISQUALIFIED, ResultState.SCRATCH]),
+                )
+            ).all()
+            for p_ath_id, p_ev_code, p_ms in prior_rows:
+                if p_ath_id is not None and p_ms is not None:
+                    k = (int(p_ath_id), str(p_ev_code))
+                    if k not in best_prior_ms or int(p_ms) < best_prior_ms[k]:
+                        best_prior_ms[k] = int(p_ms)
+
         raw_items = []
-        for res, entry, team, athlete in session.execute(stmt).all():
+        for entry in entries:
+            res = results_by_entry.get(entry.id)
+            if not res:
+                continue
+            team = team_map.get(entry.team_id)
+            athlete = athlete_map.get(entry.athlete_id) if entry.athlete_id else None
             raw_items.append(
                 {
                     "event_code": res.event_code,
@@ -47,13 +142,13 @@ def _fetch_live_snapshot(repo: SwimRepository, meet: Meet):
                     "points_awarded": res.points_awarded,
                     "is_relay": entry.is_relay,
                     "is_exhibition": entry.is_exhibition,
-                    "team_code": team.code,
+                    "team_code": team.code if team else "TEAM",
                     "first_name": athlete.first_name if athlete else None,
                     "last_name": athlete.last_name if athlete else None,
                 }
             )
 
-    return build_live_meet_snapshot(
+    snapshot = build_live_meet_snapshot(
         meet_id=meet.id,
         meet_name=meet.name,
         meet_date=meet.meet_date.isoformat(),
@@ -65,6 +160,20 @@ def _fetch_live_snapshot(repo: SwimRepository, meet: Meet):
         name_visibility=visibility,
         raw_items=raw_items,
     )
+
+    return {
+        "snapshot": snapshot,
+        "visibility": visibility,
+        "show_prelim": show_prelim,
+        "teams": teams,
+        "team_map": team_map,
+        "athletes": athletes,
+        "athlete_map": athlete_map,
+        "entries": entries,
+        "results_by_entry": results_by_entry,
+        "relay_meta_by_entry": relay_meta_by_entry,
+        "best_prior_ms": best_prior_ms,
+    }
 
 
 def render_live_center_view(
@@ -79,7 +188,10 @@ def render_live_center_view(
         st.info("Select an Active Meet in the top context bar to view live results.")
         return
 
-    snapshot = _fetch_live_snapshot(repo, selected_meet)
+    ctx = _fetch_live_context(repo, selected_meet)
+    snapshot = ctx["snapshot"]
+    visibility: NameVisibilityMode = ctx["visibility"]
+    show_prelim: bool = ctx["show_prelim"]
     can_manage_pub = bool(active_roles & (MEET_OP_ROLES | OFFICIAL_ROLES))
 
     if not snapshot.is_public and not can_manage_pub:
@@ -138,16 +250,24 @@ def render_live_center_view(
                     }
                     for r in snapshot.rows[-18:]
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         else:
             st.info("No results published yet.")
     else:
+        # Compact header & live team leaders
+        latest_ev_text = "Awaiting first event"
+        if snapshot.rows:
+            last_row = snapshot.rows[-1]
+            latest_ev_text = f"#{last_row.event_number} {last_row.event_name}"
+
         st.caption(
-            f"{snapshot.meet_name} · {snapshot.meet_date} · "
-            f"Progress: {snapshot.completed_events}/{snapshot.total_scheduled_events} events"
+            f"**{snapshot.meet_name}** · {snapshot.meet_date} · "
+            f"Progress: **{snapshot.completed_events}/{snapshot.total_scheduled_events}** events · "
+            f"Latest: **{latest_ev_text}**"
         )
+
         s1, s2 = st.columns(2)
         s1.metric(
             "Boys Leader",
@@ -164,32 +284,292 @@ def render_live_center_view(
             f"{max(snapshot.girls_team_scores.values()):.1f} pts" if snapshot.girls_team_scores else "0.0 pts",
         )
 
-        ev_options = ["All Events"] + [f"#{e.event_number} {e.name}" for e in MIAA_STANDARD_EVENTS]
-        chosen_ev = st.selectbox("Filter by Event", options=ev_options)
-        filtered_rows = (
-            snapshot.rows
-            if chosen_ev == "All Events"
-            else [r for r in snapshot.rows if f"#{r.event_number} {r.event_name}" == chosen_ev]
+        teams: list[Team] = ctx["teams"]
+        team_map: dict[int, Team] = ctx["team_map"]
+        athletes: list[Athlete] = ctx["athletes"]
+        athlete_map: dict[int, Athlete] = ctx["athlete_map"]
+        entries: list[Entry] = ctx["entries"]
+        results_by_entry: dict[int, OfficialResult] = ctx["results_by_entry"]
+        relay_meta_by_entry: dict[int, dict] = ctx["relay_meta_by_entry"]
+        best_prior_ms: dict[tuple[int, str], int] = ctx["best_prior_ms"]
+
+        # Map each athlete to their team code in this meet
+        team_by_athlete: dict[int, Team] = {}
+        for e in entries:
+            if e.athlete_id and e.athlete_id not in team_by_athlete and e.team_id in team_map:
+                team_by_athlete[e.athlete_id] = team_map[e.team_id]
+            meta = relay_meta_by_entry.get(e.id)
+            if meta and e.team_id in team_map:
+                for mid in meta.get("member_ids", []):
+                    if mid not in team_by_athlete:
+                        team_by_athlete[mid] = team_map[e.team_id]
+
+        # Parent swimmer selector bar
+        sel_c1, sel_c2 = st.columns([1.2, 2.8])
+        participating_team_ids = {e.team_id for e in entries}
+        filter_teams = [t for t in teams if t.id in participating_team_ids] or teams
+        team_opts: list[Team | None] = [None] + filter_teams
+
+        chosen_team = sel_c1.selectbox(
+            "Team",
+            options=team_opts,
+            format_func=lambda t: "All Teams" if t is None else f"{t.code} — {t.name}",
+            key=f"live_spectator_team_{selected_meet.id}",
         )
-        if filtered_rows:
-            st.dataframe(
-                [
-                    {
-                        "Event": f"#{r.event_number} {r.event_name}",
-                        "Place": r.place_display,
-                        "Team": r.team_code,
-                        "Competitor": r.competitor_display,
-                        "Result": r.mark_display,
-                        "Pts": r.points_display,
-                        "Verification": r.verification_badge,
-                    }
-                    for r in filtered_rows
-                ],
-                use_container_width=True,
-                hide_index=True,
-            )
+
+        selectable_athletes = [
+            a
+            for a in athletes
+            if chosen_team is None
+            or (team_by_athlete.get(a.id) and team_by_athlete[a.id].id == chosen_team.id)
+        ]
+        selectable_ids = [a.id for a in selectable_athletes]
+
+        followed_key = f"live_followed_athletes_{selected_meet.id}"
+        if followed_key not in st.session_state:
+            st.session_state[followed_key] = []
+        valid_followed = [aid for aid in st.session_state[followed_key] if aid in selectable_ids]
+
+        followed_ids = sel_c2.multiselect(
+            "Follow Swimmer(s)",
+            options=selectable_ids,
+            default=valid_followed,
+            format_func=lambda aid: (
+                f"{_format_public_athlete_name(athlete_map.get(aid), visibility)} "
+                f"({team_by_athlete[aid].code if aid in team_by_athlete else '—'})"
+            ),
+            placeholder="Select one or more swimmers to track their schedule & results...",
+            key=f"live_swimmer_multiselect_{selected_meet.id}",
+        )
+        st.session_state[followed_key] = followed_ids
+
+        sub_view = st.radio(
+            "View",
+            options=["My Followed Swimmers", "Browse by Event"],
+            horizontal=True,
+            key=f"live_spectator_subview_{selected_meet.id}",
+        )
+
+        ev_order = {ev.code: ev.event_number for ev in MIAA_STANDARD_EVENTS}
+
+        def _build_swimmer_event_row(e: Entry, target_aid: int) -> dict[str, str]:
+            spec = EVENT_BY_CODE.get(e.event_code)
+            ev_label = f"#{spec.event_number} {spec.name}" if spec else e.event_code
+            tm = team_map.get(e.team_id)
+            tm_code = tm.code if tm else "—"
+
+            h_num = getattr(e, "heat_number", None) or 1
+            l_num = getattr(e, "lane_number", None)
+            slot_txt = f"Heat {h_num}" + (f" · Lane {l_num}" if l_num else "")
+            if e.is_exhibition:
+                slot_txt += " · EXH"
+
+            role_txt = "Individual"
+            if e.is_relay:
+                meta = relay_meta_by_entry.get(e.id, {})
+                squad = meta.get("squad", "A")
+                m_ids = meta.get("member_ids", [])
+                leg_num = (m_ids.index(target_aid) + 1) if target_aid in m_ids else None
+                role_txt = f"{tm_code} Relay {squad}" + (f" (Leg {leg_num})" if leg_num else "")
+
+            seed_txt = "—" if (spec and spec.is_diving) else format_time_ms(e.seed_time_ms)
+            res = results_by_entry.get(e.id)
+
+            # Respect preliminary publication toggle
+            if res is not None and not show_prelim and res.state == ResultState.PRELIMINARY and not can_manage_pub:
+                res = None
+
+            if res is None:
+                return {
+                    "Event": ev_label,
+                    "Entry": role_txt,
+                    "Heat / Lane": slot_txt,
+                    "Seed": seed_txt,
+                    "Result": "Upcoming",
+                    "Place": "—",
+                    "Pts": "—",
+                    "Note": "—",
+                }
+
+            if res.state == ResultState.DISQUALIFIED:
+                res_txt, pl_txt = "DQ", "DQ"
+            elif res.state == ResultState.SCRATCH:
+                res_txt, pl_txt = "SCR", "—"
+            elif spec and spec.is_diving and res.diving_score is not None:
+                res_txt = f"{Decimal(str(res.diving_score)):.2f}"
+                pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+            else:
+                res_txt = format_time_ms(res.final_time_ms) if res.final_time_ms else "—"
+                pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+
+            note_txt = "Official" if res.state == ResultState.OFFICIAL else "Prelim"
+            if (
+                not e.is_relay
+                and not (spec and spec.is_diving)
+                and res.final_time_ms
+                and res.final_time_ms > 0
+                and res.state not in (ResultState.DISQUALIFIED, ResultState.SCRATCH)
+            ):
+                prior_best = best_prior_ms.get((target_aid, e.event_code))
+                if prior_best and res.final_time_ms < prior_best:
+                    drop_ms = prior_best - res.final_time_ms
+                    note_txt = f"Best Time (-{format_time_ms(drop_ms)})"
+                elif e.seed_time_ms and res.final_time_ms < e.seed_time_ms:
+                    drop_ms = e.seed_time_ms - res.final_time_ms
+                    note_txt = f"Seed Drop (-{format_time_ms(drop_ms)})"
+
+            return {
+                "Event": ev_label,
+                "Entry": role_txt,
+                "Heat / Lane": slot_txt,
+                "Seed": seed_txt,
+                "Result": res_txt,
+                "Place": pl_txt,
+                "Pts": f"{Decimal(str(res.points_awarded or '0.00')):.2f}",
+                "Note": note_txt,
+            }
+
+        if sub_view == "My Followed Swimmers":
+            if not followed_ids:
+                st.info(
+                    "Choose one or more swimmers in **Follow Swimmer(s)** above to see their upcoming heats, lanes, and live results."
+                )
+            else:
+                for aid in followed_ids:
+                    ath = athlete_map.get(aid)
+                    if not ath:
+                        continue
+                    disp_name = _format_public_athlete_name(ath, visibility)
+                    tm = team_by_athlete.get(aid)
+                    tm_badge = f"{tm.code} · {tm.name}" if tm else "Team"
+
+                    sw_entries = []
+                    for e in entries:
+                        if not e.is_relay and e.athlete_id == aid:
+                            sw_entries.append(e)
+                        elif e.is_relay:
+                            meta = relay_meta_by_entry.get(e.id, {})
+                            m_ids = meta.get("member_ids") or list(getattr(e, "relay_member_ids", None) or [])
+                            if aid in m_ids:
+                                sw_entries.append(e)
+
+                    sw_entries.sort(key=lambda item: ev_order.get(item.event_code, 999))
+
+                    st.markdown(
+                        f"<div style='background:#f8fafc;border-left:4px solid #0284c7;padding:0.45rem 0.75rem;"
+                        f"border-radius:6px;margin:0.65rem 0 0.35rem 0;'>"
+                        f"<strong style='font-size:1.05rem;'>{disp_name}</strong> "
+                        f"<span style='color:#475569;font-size:0.88rem;'>({tm_badge})</span>"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
+                    if sw_entries:
+                        st.dataframe(
+                            [_build_swimmer_event_row(e, aid) for e in sw_entries],
+                            width="stretch",
+                            hide_index=True,
+                        )
+                    else:
+                        st.caption("No events entered for this swimmer yet.")
         else:
-            st.info("No published results match the current filter.")
+            ev_options = ["All Scored Events"] + [f"#{e.event_number} {e.name}" for e in MIAA_STANDARD_EVENTS]
+            chosen_ev = st.selectbox("Select Event", options=ev_options, key=f"live_ev_filter_{selected_meet.id}")
+
+            if chosen_ev == "All Scored Events":
+                filtered_rows = (
+                    snapshot.rows
+                    if chosen_team is None
+                    else [r for r in snapshot.rows if r.team_code == chosen_team.code]
+                )
+                if filtered_rows:
+                    st.dataframe(
+                        [
+                            {
+                                "Event": f"#{r.event_number} {r.event_name}",
+                                "Place": r.place_display,
+                                "Team": r.team_code,
+                                "Competitor": r.competitor_display,
+                                "Result": r.mark_display,
+                                "Pts": r.points_display,
+                                "Verification": r.verification_badge,
+                            }
+                            for r in filtered_rows
+                        ],
+                        width="stretch",
+                        hide_index=True,
+                    )
+                else:
+                    st.info("No published results match the current filter.")
+            else:
+                target_spec = next(
+                    (ev for ev in MIAA_STANDARD_EVENTS if f"#{ev.event_number} {ev.name}" == chosen_ev),
+                    None,
+                )
+                ev_entries = [
+                    e
+                    for e in entries
+                    if target_spec and e.event_code == target_spec.code
+                    and (chosen_team is None or e.team_id == chosen_team.id)
+                ]
+                ev_entries.sort(
+                    key=lambda e: (
+                        getattr(e, "heat_number", None) or 1,
+                        getattr(e, "lane_number", None) or 99,
+                    )
+                )
+                if not ev_entries:
+                    st.info("No entries found for this event.")
+                else:
+                    ev_display_rows = []
+                    for e in ev_entries:
+                        tm = team_map.get(e.team_id)
+                        tm_code = tm.code if tm else "—"
+                        h_num = getattr(e, "heat_number", None) or 1
+                        l_num = getattr(e, "lane_number", None) or "—"
+                        if e.is_relay:
+                            meta = relay_meta_by_entry.get(e.id, {})
+                            squad = meta.get("squad", "A")
+                            comp_label = f"{tm_code} Relay {squad}"
+                        else:
+                            comp_label = _format_public_athlete_name(
+                                athlete_map.get(e.athlete_id) if e.athlete_id else None,
+                                visibility,
+                            )
+                        if e.is_exhibition:
+                            comp_label += " (EXH)"
+
+                        res = results_by_entry.get(e.id)
+                        if res is not None and not show_prelim and res.state == ResultState.PRELIMINARY and not can_manage_pub:
+                            res = None
+
+                        if res is None:
+                            mark_txt, pl_txt, pts_txt = "Upcoming", "—", "—"
+                        elif res.state == ResultState.DISQUALIFIED:
+                            mark_txt, pl_txt, pts_txt = "DQ", "DQ", "0.00"
+                        elif res.state == ResultState.SCRATCH:
+                            mark_txt, pl_txt, pts_txt = "SCR", "—", "0.00"
+                        elif target_spec and target_spec.is_diving and res.diving_score is not None:
+                            mark_txt = f"{Decimal(str(res.diving_score)):.2f}"
+                            pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+                            pts_txt = f"{Decimal(str(res.points_awarded or '0.00')):.2f}"
+                        else:
+                            mark_txt = format_time_ms(res.final_time_ms) if res.final_time_ms else "—"
+                            pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+                            pts_txt = f"{Decimal(str(res.points_awarded or '0.00')):.2f}"
+
+                        ev_display_rows.append(
+                            {
+                                "Heat": f"H{h_num}",
+                                "Lane": l_num,
+                                "Team": tm_code,
+                                "Swimmer / Relay": comp_label,
+                                "Seed": "—" if (target_spec and target_spec.is_diving) else format_time_ms(e.seed_time_ms),
+                                "Result": mark_txt,
+                                "Place": pl_txt,
+                                "Pts": pts_txt,
+                            }
+                        )
+                    st.dataframe(ev_display_rows, width="stretch", hide_index=True)
 
     if can_manage_pub and active_user:
         with st.expander("Publication & Privacy Controls (Authorized Meet/Org Staff)", expanded=False):
