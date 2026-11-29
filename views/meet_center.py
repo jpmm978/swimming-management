@@ -536,62 +536,67 @@ def render_meet_center_view(
                         return f"{a.last_name}, {a.first_name} ({t_cd} · {ind_c}/2 ind, {tot_c}/4 tot)"
 
                     st.caption(
-                        f"Assign swimmers to lanes for **#{lane_ev.event_number} · {lane_ev.name} — Heat {lane_heat}**:"
+                        f"Assign swimmers to lanes for **#{lane_ev.event_number} · {lane_ev.name} — Heat {lane_heat}**, then click **Save Heat Lane Assignments**:"
                     )
-                    lb_hdr = st.columns([0.7, 2.7, 1.1, 0.7])
-                    lb_hdr[0].caption("Lane")
-                    lb_hdr[1].caption("Swimmer")
-                    lb_hdr[2].caption("Seed Time / Pts")
-                    lb_hdr[3].caption("EXH")
 
-                    lane_selections: dict[int, tuple[Athlete | None, str, bool]] = {}
-                    for ln in range(1, selected_meet.lane_count + 1):
-                        cur_slot = heat_lane_existing.get(ln)
-                        cur_ath_id = cur_slot.get("athlete_id") if cur_slot else None
-                        default_idx = (
-                            swimmer_dropdown_ids.index(cur_ath_id)
-                            if cur_ath_id in swimmer_dropdown_ids
-                            else 0
-                        )
-                        default_seed = cur_slot["seed_time"] if cur_slot else "NT"
-                        default_exh = bool(cur_slot["is_exhibition"]) if cur_slot else False
+                    # Batch form: changing lane dropdowns/seeds/EXH does zero DB queries until submitted
+                    with st.form(key=f"lane_builder_form_{selected_meet.id}_{lane_ev.code}_h{lane_heat}"):
+                        lb_hdr = st.columns([0.7, 2.7, 1.1, 0.7])
+                        lb_hdr[0].caption("Lane")
+                        lb_hdr[1].caption("Swimmer")
+                        lb_hdr[2].caption("Seed Time / Pts")
+                        lb_hdr[3].caption("EXH")
 
-                        lc = st.columns([0.7, 2.7, 1.1, 0.7])
-                        lc[0].markdown(f"**Lane {ln}**")
-                        chosen_ath = lc[1].selectbox(
-                            f"Lane {ln} Swimmer",
-                            options=swimmer_dropdown_opts,
-                            index=default_idx,
-                            format_func=_fmt_lane_swimmer,
-                            key=f"lb_swimmer_{selected_meet.id}_{lane_ev.code}_h{lane_heat}_l{ln}",
-                            label_visibility="collapsed",
-                        )
-                        seed_in = lc[2].text_input(
-                            f"Lane {ln} Seed",
-                            value=default_seed,
-                            disabled=(chosen_ath is None or lane_ev.is_diving),
-                            key=f"lb_seed_{selected_meet.id}_{lane_ev.code}_h{lane_heat}_l{ln}",
-                            label_visibility="collapsed",
-                        )
-                        exh_in = lc[3].checkbox(
-                            "EXH",
-                            value=default_exh,
-                            disabled=(chosen_ath is None),
-                            key=f"lb_exh_{selected_meet.id}_{lane_ev.code}_h{lane_heat}_l{ln}",
-                        )
-                        lane_selections[ln] = (chosen_ath, seed_in, exh_in)
+                        lane_selections: dict[int, tuple[Athlete | None, str, bool]] = {}
+                        for ln in range(1, selected_meet.lane_count + 1):
+                            cur_slot = heat_lane_existing.get(ln)
+                            cur_ath_id = cur_slot.get("athlete_id") if cur_slot else None
+                            default_idx = (
+                                swimmer_dropdown_ids.index(cur_ath_id)
+                                if cur_ath_id in swimmer_dropdown_ids
+                                else 0
+                            )
+                            default_seed = cur_slot["seed_time"] if cur_slot else "NT"
+                            default_exh = bool(cur_slot["is_exhibition"]) if cur_slot else False
 
-                    if st.button(
-                        f"Save Heat {lane_heat} Lane Assignments",
-                        type="primary",
-                        key=f"save_lb_{selected_meet.id}_{lane_ev.code}_h{lane_heat}",
-                    ):
+                            lc = st.columns([0.7, 2.7, 1.1, 0.7])
+                            lc[0].markdown(f"**Lane {ln}**")
+                            chosen_ath = lc[1].selectbox(
+                                f"Lane {ln} Swimmer",
+                                options=swimmer_dropdown_opts,
+                                index=default_idx,
+                                format_func=_fmt_lane_swimmer,
+                                key=f"lb_swimmer_{selected_meet.id}_{lane_ev.code}_h{lane_heat}_l{ln}",
+                                label_visibility="collapsed",
+                            )
+                            seed_in = lc[2].text_input(
+                                f"Lane {ln} Seed",
+                                value=default_seed,
+                                disabled=lane_ev.is_diving,
+                                key=f"lb_seed_{selected_meet.id}_{lane_ev.code}_h{lane_heat}_l{ln}",
+                                label_visibility="collapsed",
+                            )
+                            exh_in = lc[3].checkbox(
+                                "EXH",
+                                value=default_exh,
+                                key=f"lb_exh_{selected_meet.id}_{lane_ev.code}_h{lane_heat}_l{ln}",
+                            )
+                            lane_selections[ln] = (chosen_ath, seed_in, exh_in)
+
+                        submitted_lane_grid = st.form_submit_button(
+                            f"Save Heat {lane_heat} Lane Assignments",
+                            type="primary",
+                        )
+
+                    if submitted_lane_grid:
                         chosen_ids = [ath.id for ath, _, _ in lane_selections.values() if ath is not None]
                         if len(chosen_ids) != len(set(chosen_ids)):
                             st.error("The same swimmer is selected in multiple lanes of this heat.")
                         else:
                             updated_slots: list[tuple[int, int, int]] = []
                             removed_eids: list[int] = []
+
+                            # Single transaction for all lane additions, updates, and removals
                             with repo.session() as session:
                                 ev_db_entries = list(
                                     session.scalars(
@@ -602,42 +607,39 @@ def render_meet_center_view(
                                         )
                                     ).all()
                                 )
+                                ev_entry_ids = [e.id for e in ev_db_entries]
+                                existing_res_by_eid = (
+                                    {
+                                        res.entry_id: res
+                                        for res in session.scalars(
+                                            select(OfficialResult).where(
+                                                OfficialResult.meet_id == selected_meet.id,
+                                                OfficialResult.entry_id.in_(ev_entry_ids),
+                                            )
+                                        ).all()
+                                    }
+                                    if ev_entry_ids
+                                    else {}
+                                )
                                 entry_by_athlete = {e.athlete_id: e for e in ev_db_entries if e.athlete_id}
+
+                                def _delete_entry_and_result(target_eid: int) -> None:
+                                    res_obj = existing_res_by_eid.pop(target_eid, None)
+                                    if res_obj is not None:
+                                        session.delete(res_obj)
+                                    ent_obj = next((e for e in ev_db_entries if e.id == target_eid), None)
+                                    if ent_obj is not None:
+                                        session.delete(ent_obj)
+                                    removed_eids.append(target_eid)
 
                                 for ln, (ath_obj, seed_txt, is_exh_flag) in lane_selections.items():
                                     prev_slot = heat_lane_existing.get(ln)
                                     if ath_obj is None:
                                         if prev_slot is not None:
-                                            old_eid = int(prev_slot["entry_id"])
-                                            old_res = session.scalar(
-                                                select(OfficialResult).where(
-                                                    OfficialResult.meet_id == selected_meet.id,
-                                                    OfficialResult.entry_id == old_eid,
-                                                )
-                                            )
-                                            if old_res is not None:
-                                                session.delete(old_res)
-                                                session.flush()
-                                            old_ent = session.get(Entry, old_eid)
-                                            if old_ent is not None:
-                                                session.delete(old_ent)
-                                            removed_eids.append(old_eid)
+                                            _delete_entry_and_result(int(prev_slot["entry_id"]))
                                     else:
                                         if prev_slot is not None and prev_slot.get("athlete_id") != ath_obj.id:
-                                            old_eid = int(prev_slot["entry_id"])
-                                            old_res = session.scalar(
-                                                select(OfficialResult).where(
-                                                    OfficialResult.meet_id == selected_meet.id,
-                                                    OfficialResult.entry_id == old_eid,
-                                                )
-                                            )
-                                            if old_res is not None:
-                                                session.delete(old_res)
-                                                session.flush()
-                                            old_ent = session.get(Entry, old_eid)
-                                            if old_ent is not None:
-                                                session.delete(old_ent)
-                                            removed_eids.append(old_eid)
+                                            _delete_entry_and_result(int(prev_slot["entry_id"]))
 
                                         existing_ath_entry = entry_by_athlete.get(ath_obj.id)
                                         seed_ms_val = None if lane_ev.is_diving else parse_time_to_ms(seed_txt)
