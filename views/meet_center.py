@@ -161,6 +161,7 @@ def render_meet_center_view(
     db_entries: list[Entry] = []
     db_results: dict[int, OfficialResult] = {}
     meet_audit_logs: list[AuditLog] = []
+    best_time_ms_by_ath_ev: dict[tuple[int, str], int] = {}
 
     if selected_meet:
         with repo.session() as session:
@@ -203,6 +204,22 @@ def render_meet_center_view(
                 if entry_id_strs
                 else []
             )
+
+            hist_rows = session.execute(
+                select(Entry.athlete_id, Entry.event_code, OfficialResult.final_time_ms)
+                .join(OfficialResult, OfficialResult.entry_id == Entry.id)
+                .where(
+                    Entry.athlete_id.is_not(None),
+                    OfficialResult.final_time_ms.is_not(None),
+                    OfficialResult.final_time_ms > 0,
+                    OfficialResult.state.notin_([ResultState.DISQUALIFIED, ResultState.SCRATCH]),
+                )
+            ).all()
+            for h_ath_id, h_ev_code, h_ms in hist_rows:
+                if h_ath_id is not None and h_ms is not None:
+                    k = (int(h_ath_id), str(h_ev_code))
+                    if k not in best_time_ms_by_ath_ev or int(h_ms) < best_time_ms_by_ath_ev[k]:
+                        best_time_ms_by_ath_ev[k] = int(h_ms)
 
         girls_scores: dict[str, Decimal] = {}
         boys_scores: dict[str, Decimal] = {}
@@ -381,6 +398,29 @@ def render_meet_center_view(
                     relays += 1
             return indiv, indiv + relays
 
+        def _default_seed_str(athlete_id: int, ev_code: str, is_diving: bool) -> str:
+            if is_diving:
+                return ""
+            best_ms = best_time_ms_by_ath_ev.get((athlete_id, ev_code))
+            return format_time_ms(best_ms) if best_ms else "NT"
+
+        def _resolve_seed_ms(
+            seed_text: str,
+            *,
+            athlete_id: int,
+            ev_code: str,
+            is_diving: bool,
+            imported_seed_ms: int | None = None,
+        ) -> int | None:
+            if is_diving:
+                return None
+            if imported_seed_ms is not None:
+                return imported_seed_ms
+            cleaned = (seed_text or "").strip()
+            if not cleaned or cleaned.upper() == "NT":
+                return best_time_ms_by_ath_ev.get((athlete_id, ev_code))
+            return parse_time_to_ms(cleaned)
+
         def _get_seeded_rows_for_event(
             ev_code: str,
             *,
@@ -544,7 +584,9 @@ def render_meet_center_view(
                         t_id = team_id_by_athlete.get(a.id)
                         t_cd = team_map[t_id].code if (t_id and t_id in team_map) else "—"
                         ind_c, tot_c = _athlete_event_counts(a.id)
-                        return f"{a.last_name}, {a.first_name} ({t_cd} · {ind_c}/2 ind, {tot_c}/4 tot)"
+                        best_ms = best_time_ms_by_ath_ev.get((a.id, lane_ev.code))
+                        best_str = f" · PR {format_time_ms(best_ms)}" if best_ms else ""
+                        return f"{a.last_name}, {a.first_name} ({t_cd} · {ind_c}/2 ind, {tot_c}/4 tot{best_str})"
 
                     heat_note = (
                         " (Heat 2+ defaults to **EXH** automatically)"
@@ -552,7 +594,8 @@ def render_meet_center_view(
                         else ""
                     )
                     st.caption(
-                        f"Assign swimmers to lanes for **#{lane_ev.event_number} · {lane_ev.name} — Heat {lane_heat}**{heat_note}, then click **Save Heat Lane Assignments**:"
+                        f"Assign swimmers to lanes for **#{lane_ev.event_number} · {lane_ev.name} — Heat {lane_heat}**{heat_note} "
+                        "(defaults to swimmer's DB best time or NT; manual times override):",
                     )
 
                     with st.form(key=f"lane_builder_form_{selected_meet.id}_{lane_ev.code}_h{lane_heat}"):
@@ -571,7 +614,12 @@ def render_meet_center_view(
                                 if cur_ath_id in swimmer_dropdown_ids
                                 else 0
                             )
-                            default_seed = cur_slot["seed_time"] if cur_slot else "NT"
+                            if cur_slot:
+                                default_seed = cur_slot["seed_time"]
+                            elif cur_ath_id is not None:
+                                default_seed = _default_seed_str(cur_ath_id, lane_ev.code, lane_ev.is_diving)
+                            else:
+                                default_seed = "NT"
                             default_exh = (
                                 bool(cur_slot["is_exhibition"])
                                 if cur_slot
@@ -661,7 +709,12 @@ def render_meet_center_view(
                                             _delete_entry_and_result(int(prev_slot["entry_id"]))
 
                                         existing_ath_entry = entry_by_athlete.get(ath_obj.id)
-                                        seed_ms_val = None if lane_ev.is_diving else parse_time_to_ms(seed_txt)
+                                        seed_ms_val = _resolve_seed_ms(
+                                            seed_txt,
+                                            athlete_id=ath_obj.id,
+                                            ev_code=lane_ev.code,
+                                            is_diving=lane_ev.is_diving,
+                                        )
                                         resolved_team_id = team_id_by_athlete.get(
                                             ath_obj.id,
                                             lane_team_filter.id
@@ -763,7 +816,7 @@ def render_meet_center_view(
                         selected_event_lanes: dict[str, int] = {}
                         checked_indiv_events: list[str] = []
 
-                        st.markdown("**Check individual events and enter Heat & Lane directly on each row (Heat 2+ defaults to EXH):**")
+                        st.markdown("**Check individual events (pre-filled with DB best time or NT; Heat 2+ defaults to EXH):**")
                         hdr_cols = st.columns([2.2, 0.75, 0.75, 1.05, 0.65, 0.65])
                         hdr_cols[0].caption("Event")
                         hdr_cols[1].caption("Heat")
@@ -811,9 +864,10 @@ def render_meet_center_view(
                                     label_visibility="collapsed",
                                 )
                             )
+                            row_default_seed = _default_seed_str(matrix_athlete.id, ev.code, ev.is_diving)
                             seed_val = r_cols[3].text_input(
                                 f"Seed for {ev.code}",
-                                value="NT",
+                                value=row_default_seed,
                                 disabled=not is_checked or ev.is_diving,
                                 key=f"seed_ind_{selected_meet.id}_{matrix_athlete.id}_{ev.code}",
                                 label_visibility="collapsed",
@@ -863,10 +917,11 @@ def render_meet_center_view(
                                             event_code=ev_code,
                                             is_relay=False,
                                             is_exhibition=bool(selected_event_exh.get(ev_code, False) or h_num != 1),
-                                            seed_time_ms=(
-                                                None
-                                                if ev_spec.is_diving
-                                                else parse_time_to_ms(selected_event_seeds.get(ev_code, "NT"))
+                                            seed_time_ms=_resolve_seed_ms(
+                                                selected_event_seeds.get(ev_code, "NT"),
+                                                athlete_id=matrix_athlete.id,
+                                                ev_code=ev_code,
+                                                is_diving=ev_spec.is_diving,
                                             ),
                                         )
                                         if hasattr(new_ent, "heat_number"):
@@ -1162,6 +1217,14 @@ def render_meet_center_view(
                                         event_entry_counts[mapped_ev.code] = idx_in_ev + 1
                                         auto_exh_flag = h_num != 1
 
+                                        resolved_seed_ms = _resolve_seed_ms(
+                                            ent_row.seed_time_str,
+                                            athlete_id=ath.id,
+                                            ev_code=mapped_ev.code,
+                                            is_diving=mapped_ev.is_diving,
+                                            imported_seed_ms=ent_row.seed_time_ms,
+                                        )
+
                                         new_imp_ent = Entry(
                                             meet_id=selected_meet.id,
                                             team_id=vis_team.id,
@@ -1169,9 +1232,7 @@ def render_meet_center_view(
                                             event_code=mapped_ev.code,
                                             is_relay=mapped_ev.is_relay,
                                             is_exhibition=auto_exh_flag,
-                                            seed_time_ms=(
-                                                None if mapped_ev.is_diving else ent_row.seed_time_ms
-                                            ),
+                                            seed_time_ms=resolved_seed_ms,
                                         )
                                         if hasattr(new_imp_ent, "heat_number"):
                                             new_imp_ent.heat_number = h_num
@@ -1373,7 +1434,15 @@ def render_meet_center_view(
                                     if ent_obj is not None:
                                         ent_obj.is_exhibition = new_exh
                                         if not ev_filter.is_diving:
-                                            ent_obj.seed_time_ms = parse_time_to_ms(new_seed_str)
+                                            if ent_obj.athlete_id is not None:
+                                                ent_obj.seed_time_ms = _resolve_seed_ms(
+                                                    new_seed_str,
+                                                    athlete_id=ent_obj.athlete_id,
+                                                    ev_code=ev_filter.code,
+                                                    is_diving=False,
+                                                )
+                                            else:
+                                                ent_obj.seed_time_ms = parse_time_to_ms(new_seed_str)
                                         if hasattr(ent_obj, "heat_number"):
                                             ent_obj.heat_number = new_h
                                         if hasattr(ent_obj, "lane_number"):
