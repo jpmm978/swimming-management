@@ -28,11 +28,13 @@ def _format_public_athlete_name(athlete: Athlete | None, visibility: NameVisibil
         return "Swimmer"
     first = (athlete.first_name or "").strip()
     last = (athlete.last_name or "").strip()
-    if visibility == NameVisibilityMode.INITIALS_ONLY:
+    vis_val = (visibility.value if hasattr(visibility, "value") else str(visibility)).lower()
+
+    if "initial" in vis_val and "first_last" not in vis_val:
         fi = f"{first[0]}." if first else ""
         li = f"{last[0]}." if last else ""
         return f"{fi} {li}".strip() or "Swimmer"
-    if visibility == NameVisibilityMode.FIRST_LAST_INITIAL:
+    if "first_last_initial" in vis_val or "last_initial" in vis_val:
         li = f"{last[0]}." if last else ""
         return f"{first} {li}".strip() or "Swimmer"
     return f"{first} {last}".strip() or "Swimmer"
@@ -105,7 +107,6 @@ def _fetch_live_context(repo: SwimRepository, meet: Meet) -> dict:
         )
         athlete_map = {a.id: a for a in athletes}
 
-        # Prior best times across other meets for PB / drop badges
         best_prior_ms: dict[tuple[int, str], int] = {}
         if relevant_athlete_ids:
             prior_rows = session.execute(
@@ -256,7 +257,6 @@ def render_live_center_view(
         else:
             st.info("No results published yet.")
     else:
-        # Compact header & live team leaders
         latest_ev_text = "Awaiting first event"
         if snapshot.rows:
             last_row = snapshot.rows[-1]
@@ -293,7 +293,6 @@ def render_live_center_view(
         relay_meta_by_entry: dict[int, dict] = ctx["relay_meta_by_entry"]
         best_prior_ms: dict[tuple[int, str], int] = ctx["best_prior_ms"]
 
-        # Map each athlete to their team code in this meet
         team_by_athlete: dict[int, Team] = {}
         for e in entries:
             if e.athlete_id and e.athlete_id not in team_by_athlete and e.team_id in team_map:
@@ -304,7 +303,6 @@ def render_live_center_view(
                     if mid not in team_by_athlete:
                         team_by_athlete[mid] = team_map[e.team_id]
 
-        # Parent swimmer selector bar
         sel_c1, sel_c2 = st.columns([1.2, 2.8])
         participating_team_ids = {e.team_id for e in entries}
         filter_teams = [t for t in teams if t.id in participating_team_ids] or teams
@@ -375,7 +373,6 @@ def render_live_center_view(
             seed_txt = "—" if (spec and spec.is_diving) else format_time_ms(e.seed_time_ms)
             res = results_by_entry.get(e.id)
 
-            # Respect preliminary publication toggle
             if res is not None and not show_prelim and res.state == ResultState.PRELIMINARY and not can_manage_pub:
                 res = None
 
