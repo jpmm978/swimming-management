@@ -850,7 +850,7 @@ def render_meet_center_view(
                 st.dataframe(display_seeded, width="stretch", hide_index=True)
 
                 if active_user and not selected_meet.is_locked:
-                    with st.expander("Edit Saved Entry (Exhibition EXH, Heat, Lane & Seed Time)", expanded=False):
+                    with st.expander("Edit or Remove Saved Entry (EXH, Heat, Lane, Seed Time)", expanded=False):
                         target_row = st.selectbox(
                             "Select Saved Entry in Event",
                             options=seeded,
@@ -904,7 +904,12 @@ def render_meet_center_view(
                             key=f"edit_exh_{selected_meet.id}_{ev_filter.code}_{eid}",
                         )
 
-                        if st.button("Save Entry Changes", type="primary", key=f"save_entry_edits_{ev_filter.code}_{eid}"):
+                        btn_save_col, btn_del_col = st.columns([1.2, 1.0])
+                        if btn_save_col.button(
+                            "Save Entry Changes",
+                            type="primary",
+                            key=f"save_entry_edits_{ev_filter.code}_{eid}",
+                        ):
                             heat_lane_overrides[eid] = {"heat": new_heat, "lane": new_lane}
                             with repo.session() as session:
                                 db_entry = session.get(Entry, eid)
@@ -921,6 +926,47 @@ def render_meet_center_view(
                                 f"Updated {target_row['athlete_name']} — "
                                 f"Heat {new_heat}, Lane {new_lane}, "
                                 f"{'EXH' if new_exh else 'Scoring'}."
+                            )
+                            st.rerun()
+
+                        if btn_del_col.button(
+                            "Remove Entry from Event",
+                            key=f"remove_entry_btn_{ev_filter.code}_{eid}",
+                        ):
+                            heat_lane_overrides.pop(eid, None)
+                            jd_overrides.pop(eid, None)
+                            place_overrides.pop(eid, None)
+                            with repo.session() as session:
+                                existing_res = session.scalar(
+                                    select(OfficialResult).where(
+                                        OfficialResult.meet_id == selected_meet.id,
+                                        OfficialResult.entry_id == eid,
+                                    )
+                                )
+                                if existing_res is not None:
+                                    session.delete(existing_res)
+                                    session.flush()
+
+                                db_entry = session.get(Entry, eid)
+                                if db_entry is not None:
+                                    session.delete(db_entry)
+
+                                repo.record_audit(
+                                    session,
+                                    action="meet.entry_removed",
+                                    entity_type="entry",
+                                    entity_id=eid,
+                                    org_id=selected_meet.host_org_id,
+                                    actor_user_id=active_user.id,
+                                    details={
+                                        "meet_id": selected_meet.id,
+                                        "event_code": ev_filter.code,
+                                        "athlete_name": target_row["athlete_name"],
+                                    },
+                                )
+                                session.commit()
+                            st.success(
+                                f"Removed {target_row['athlete_name']} from #{ev_filter.event_number} · {ev_filter.name}."
                             )
                             st.rerun()
             else:
