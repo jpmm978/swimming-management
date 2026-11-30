@@ -467,7 +467,15 @@ def main() -> None:
             selected_org = org_choice
 
     org_teams = [t for t in teams if selected_org is None or t.org_id == selected_org.id] or teams
-    selected_team = next((t for t in org_teams if t.id == st.session_state.get("selected_team_id")), org_teams[0] if org_teams else None)
+    selected_team = next(
+        (t for t in org_teams if t.id == st.session_state.get("selected_team_id")),
+        org_teams[0] if org_teams else None,
+    )
+    if selected_team is not None and "top_team_select" in st.session_state:
+        cur_widget_team = st.session_state["top_team_select"]
+        if getattr(cur_widget_team, "id", None) != selected_team.id and selected_team in org_teams:
+            st.session_state["top_team_select"] = selected_team
+
     with c_team:
         if org_teams:
             team_choice = st.selectbox(
