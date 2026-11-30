@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+import html
 
 from sqlalchemy import select
 import streamlit as st
@@ -38,6 +39,35 @@ def _format_public_athlete_name(athlete: Athlete | None, visibility: NameVisibil
         li = f"{last[0]}." if last else ""
         return f"{first} {li}".strip() or "Swimmer"
     return f"{first} {last}".strip() or "Swimmer"
+
+
+def _render_striped_table(headers: list[str], rows: list[list[str]], right_align_cols: set[int] | None = None) -> None:
+    right_cols = right_align_cols or set()
+    th_cells = "".join(
+        f"<th style='padding:0.45rem 0.65rem;text-align:{'right' if idx in right_cols else 'left'};"
+        f"font-size:0.8rem;font-weight:700;color:#1e293b;background:#e2e8f0;border-bottom:1px solid #cbd5e1;'>"
+        f"{html.escape(h)}</th>"
+        for idx, h in enumerate(headers)
+    )
+    body_tr: list[str] = []
+    for r_idx, row in enumerate(rows):
+        row_bg = "#ffffff" if r_idx % 2 == 0 else "#f1f5f9"
+        td_cells = "".join(
+            f"<td style='padding:0.4rem 0.65rem;text-align:{'right' if c_idx in right_cols else 'left'};"
+            f"font-size:0.85rem;color:#0f172a;border-bottom:1px solid #e2e8f0;'>"
+            f"{html.escape(cell)}</td>"
+            for c_idx, cell in enumerate(row)
+        )
+        body_tr.append(f"<tr style='background:{row_bg};'>{td_cells}</tr>")
+
+    table_html = (
+        "<div style='overflow-x:auto;border:1px solid #cbd5e1;border-radius:8px;margin-bottom:0.75rem;'>"
+        "<table style='width:100%;border-collapse:collapse;'>"
+        f"<thead><tr>{th_cells}</tr></thead>"
+        f"<tbody>{''.join(body_tr)}</tbody>"
+        "</table></div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
 
 
 def _fetch_live_context(repo: SwimRepository, meet: Meet) -> dict:
@@ -215,11 +245,11 @@ def render_live_center_view(
         st.markdown(
             f"""
             <div style="background:#0b2545;color:#fff;padding:1.25rem 1.5rem;border-radius:12px;margin-bottom:1rem;">
-              <div style="font-size:1.5rem;font-weight:800;">{snapshot.meet_name}</div>
+              <div style="font-size:1.5rem;font-weight:800;">{html.escape(snapshot.meet_name)}</div>
               <div style="font-size:1rem;opacity:0.9;">
-                {snapshot.meet_date} · {snapshot.course} ({snapshot.lane_count} Lanes) ·
+                {html.escape(snapshot.meet_date)} · {html.escape(snapshot.course)} ({snapshot.lane_count} Lanes) ·
                 Events Scored: {snapshot.completed_events} / {snapshot.total_scheduled_events} ·
-                Status: {snapshot.meet_status.upper()}
+                Status: {html.escape(snapshot.meet_status.upper())}
               </div>
             </div>
             """,
@@ -244,21 +274,21 @@ def render_live_center_view(
         st.divider()
         st.subheader("Latest Event Results")
         if snapshot.rows:
-            st.dataframe(
+            _render_striped_table(
+                ["Event", "Place", "Team", "Competitor", "Mark", "Points", "Status"],
                 [
-                    {
-                        "Event": f"#{r.event_number} {r.event_name}",
-                        "Place": r.place_display,
-                        "Team": _full_team_label(r.team_code),
-                        "Competitor": r.competitor_display,
-                        "Mark": r.mark_display,
-                        "Points": r.points_display,
-                        "Status": r.verification_badge,
-                    }
+                    [
+                        f"#{r.event_number} {r.event_name}",
+                        r.place_display,
+                        _full_team_label(r.team_code),
+                        r.competitor_display,
+                        r.mark_display,
+                        r.points_display,
+                        r.verification_badge,
+                    ]
                     for r in snapshot.rows[-18:]
                 ],
-                width="stretch",
-                hide_index=True,
+                right_align_cols={4, 5},
             )
         else:
             st.info("No results published yet.")
@@ -353,7 +383,7 @@ def render_live_center_view(
 
         ev_order = {ev.code: ev.event_number for ev in MIAA_STANDARD_EVENTS}
 
-        def _build_swimmer_event_row(e: Entry, target_aid: int) -> dict[str, str]:
+        def _build_swimmer_event_row(e: Entry, target_aid: int) -> list[str]:
             spec = EVENT_BY_CODE.get(e.event_code)
             ev_label = f"#{spec.event_number} {spec.name}" if spec else e.event_code
             tm = team_map.get(e.team_id)
@@ -380,16 +410,7 @@ def render_live_center_view(
                 res = None
 
             if res is None:
-                return {
-                    "Event": ev_label,
-                    "Entry": role_txt,
-                    "Heat / Lane": slot_txt,
-                    "Seed": seed_txt,
-                    "Result": "Upcoming",
-                    "Place": "—",
-                    "Pts": "—",
-                    "Note": "—",
-                }
+                return [ev_label, role_txt, slot_txt, seed_txt, "Upcoming", "—", "—", "—"]
 
             if res.state == ResultState.DISQUALIFIED:
                 res_txt, pl_txt = "DQ", "DQ"
@@ -418,16 +439,16 @@ def render_live_center_view(
                     drop_ms = e.seed_time_ms - res.final_time_ms
                     note_txt = f"Seed Drop (-{format_time_ms(drop_ms)})"
 
-            return {
-                "Event": ev_label,
-                "Entry": role_txt,
-                "Heat / Lane": slot_txt,
-                "Seed": seed_txt,
-                "Result": res_txt,
-                "Place": pl_txt,
-                "Pts": f"{Decimal(str(res.points_awarded or '0.00')):.2f}",
-                "Note": note_txt,
-            }
+            return [
+                ev_label,
+                role_txt,
+                slot_txt,
+                seed_txt,
+                res_txt,
+                pl_txt,
+                f"{Decimal(str(res.points_awarded or '0.00')):.2f}",
+                note_txt,
+            ]
 
         if sub_view == "My Followed Swimmers":
             if not followed_ids:
@@ -458,16 +479,16 @@ def render_live_center_view(
                     st.markdown(
                         f"<div style='background:#f8fafc;border-left:4px solid #0284c7;padding:0.45rem 0.75rem;"
                         f"border-radius:6px;margin:0.65rem 0 0.35rem 0;'>"
-                        f"<strong style='font-size:1.05rem;'>{disp_name}</strong> "
-                        f"<span style='color:#475569;font-size:0.88rem;'>({tm_badge})</span>"
+                        f"<strong style='font-size:1.05rem;'>{html.escape(disp_name)}</strong> "
+                        f"<span style='color:#475569;font-size:0.88rem;'>({html.escape(tm_badge)})</span>"
                         f"</div>",
                         unsafe_allow_html=True,
                     )
                     if sw_entries:
-                        st.dataframe(
+                        _render_striped_table(
+                            ["Event", "Entry", "Heat / Lane", "Seed", "Result", "Place", "Pts", "Note"],
                             [_build_swimmer_event_row(e, aid) for e in sw_entries],
-                            width="stretch",
-                            hide_index=True,
+                            right_align_cols={3, 4, 6},
                         )
                     else:
                         st.caption("No events entered for this swimmer yet.")
@@ -481,25 +502,36 @@ def render_live_center_view(
                     if chosen_team is None
                     else [r for r in snapshot.rows if r.team_code == chosen_team.code]
                 )
-                if filtered_rows:
-                    st.dataframe(
-                        [
-                            {
-                                "Event": f"#{r.event_number} {r.event_name}",
-                                "Place": r.place_display,
-                                "Team": _full_team_label(r.team_code),
-                                "Competitor": r.competitor_display,
-                                "Result": r.mark_display,
-                                "Pts": r.points_display,
-                                "Verification": r.verification_badge,
-                            }
-                            for r in filtered_rows
-                        ],
-                        width="stretch",
-                        hide_index=True,
-                    )
-                else:
+                if not filtered_rows:
                     st.info("No published results match the current filter.")
+                else:
+                    grouped_by_ev: dict[str, list] = {}
+                    for r in filtered_rows:
+                        ev_hdr = f"#{r.event_number} {r.event_name}"
+                        grouped_by_ev.setdefault(ev_hdr, []).append(r)
+
+                    for ev_hdr, ev_r_list in grouped_by_ev.items():
+                        st.markdown(
+                            f"<div style='background:#f1f5f9;border-left:4px solid #0f172a;padding:0.4rem 0.7rem;"
+                            f"border-radius:6px;margin:0.7rem 0 0.35rem 0;font-weight:700;color:#0f172a;'>"
+                            f"{html.escape(ev_hdr)}</div>",
+                            unsafe_allow_html=True,
+                        )
+                        _render_striped_table(
+                            ["Place", "Team", "Competitor", "Result", "Pts", "Status"],
+                            [
+                                [
+                                    r.place_display,
+                                    _full_team_label(r.team_code),
+                                    r.competitor_display,
+                                    r.mark_display,
+                                    r.points_display,
+                                    r.verification_badge,
+                                ]
+                                for r in ev_r_list
+                            ],
+                            right_align_cols={3, 4},
+                        )
             else:
                 target_spec = next(
                     (ev for ev in MIAA_STANDARD_EVENTS if f"#{ev.event_number} {ev.name}" == chosen_ev),
@@ -520,56 +552,70 @@ def render_live_center_view(
                 if not ev_entries:
                     st.info("No entries found for this event.")
                 else:
-                    ev_display_rows = []
+                    heats_grouped: dict[int, list[Entry]] = {}
                     for e in ev_entries:
-                        tm = team_map.get(e.team_id)
-                        tm_name = tm.name if tm else "—"
-                        h_num = getattr(e, "heat_number", None) or 1
-                        l_num = getattr(e, "lane_number", None) or "—"
-                        if e.is_relay:
-                            meta = relay_meta_by_entry.get(e.id, {})
-                            squad = meta.get("squad", "A")
-                            comp_label = f"{tm_name} Relay {squad}"
-                        else:
-                            comp_label = _format_public_athlete_name(
-                                athlete_map.get(e.athlete_id) if e.athlete_id else None,
-                                visibility,
-                            )
-                        if e.is_exhibition:
-                            comp_label += " (EXH)"
+                        h_num = int(getattr(e, "heat_number", None) or 1)
+                        heats_grouped.setdefault(h_num, []).append(e)
 
-                        res = results_by_entry.get(e.id)
-                        if res is not None and not show_prelim and res.state == ResultState.PRELIMINARY and not can_manage_pub:
-                            res = None
-
-                        if res is None:
-                            mark_txt, pl_txt, pts_txt = "Upcoming", "—", "—"
-                        elif res.state == ResultState.DISQUALIFIED:
-                            mark_txt, pl_txt, pts_txt = "DQ", "DQ", "0.00"
-                        elif res.state == ResultState.SCRATCH:
-                            mark_txt, pl_txt, pts_txt = "SCR", "—", "0.00"
-                        elif target_spec and target_spec.is_diving and res.diving_score is not None:
-                            mark_txt = f"{Decimal(str(res.diving_score)):.2f}"
-                            pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
-                            pts_txt = f"{Decimal(str(res.points_awarded or '0.00')):.2f}"
-                        else:
-                            mark_txt = format_time_ms(res.final_time_ms) if res.final_time_ms else "—"
-                            pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
-                            pts_txt = f"{Decimal(str(res.points_awarded or '0.00')):.2f}"
-
-                        ev_display_rows.append(
-                            {
-                                "Heat": f"H{h_num}",
-                                "Lane": l_num,
-                                "Team": tm_name,
-                                "Swimmer / Relay": comp_label,
-                                "Seed": "—" if (target_spec and target_spec.is_diving) else format_time_ms(e.seed_time_ms),
-                                "Result": mark_txt,
-                                "Place": pl_txt,
-                                "Pts": pts_txt,
-                            }
+                    for h_num in sorted(heats_grouped.keys()):
+                        st.markdown(
+                            f"<div style='background:#f8fafc;border-left:4px solid #0284c7;padding:0.35rem 0.65rem;"
+                            f"border-radius:6px;margin:0.6rem 0 0.3rem 0;font-weight:700;color:#0f172a;'>"
+                            f"Heat {h_num}</div>",
+                            unsafe_allow_html=True,
                         )
-                    st.dataframe(ev_display_rows, width="stretch", hide_index=True)
+                        h_display_rows: list[list[str]] = []
+                        for e in heats_grouped[h_num]:
+                            tm = team_map.get(e.team_id)
+                            tm_name = tm.name if tm else "—"
+                            l_num = getattr(e, "lane_number", None) or "—"
+                            if e.is_relay:
+                                meta = relay_meta_by_entry.get(e.id, {})
+                                squad = meta.get("squad", "A")
+                                comp_label = f"{tm_name} Relay {squad}"
+                            else:
+                                comp_label = _format_public_athlete_name(
+                                    athlete_map.get(e.athlete_id) if e.athlete_id else None,
+                                    visibility,
+                                )
+                            if e.is_exhibition:
+                                comp_label += " (EXH)"
+
+                            res = results_by_entry.get(e.id)
+                            if res is not None and not show_prelim and res.state == ResultState.PRELIMINARY and not can_manage_pub:
+                                res = None
+
+                            if res is None:
+                                mark_txt, pl_txt, pts_txt = "Upcoming", "—", "—"
+                            elif res.state == ResultState.DISQUALIFIED:
+                                mark_txt, pl_txt, pts_txt = "DQ", "DQ", "0.00"
+                            elif res.state == ResultState.SCRATCH:
+                                mark_txt, pl_txt, pts_txt = "SCR", "—", "0.00"
+                            elif target_spec and target_spec.is_diving and res.diving_score is not None:
+                                mark_txt = f"{Decimal(str(res.diving_score)):.2f}"
+                                pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+                                pts_txt = f"{Decimal(str(res.points_awarded or '0.00')):.2f}"
+                            else:
+                                mark_txt = format_time_ms(res.final_time_ms) if res.final_time_ms else "—"
+                                pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+                                pts_txt = f"{Decimal(str(res.points_awarded or '0.00')):.2f}"
+
+                            h_display_rows.append(
+                                [
+                                    str(l_num),
+                                    tm_name,
+                                    comp_label,
+                                    "—" if (target_spec and target_spec.is_diving) else format_time_ms(e.seed_time_ms),
+                                    mark_txt,
+                                    pl_txt,
+                                    pts_txt,
+                                ]
+                            )
+                        _render_striped_table(
+                            ["Lane", "Team", "Swimmer / Relay", "Seed", "Result", "Place", "Pts"],
+                            h_display_rows,
+                            right_align_cols={3, 4, 6},
+                        )
 
     if can_manage_pub and active_user:
         with st.expander("Publication & Privacy Controls (Authorized Meet/Org Staff)", expanded=False):
