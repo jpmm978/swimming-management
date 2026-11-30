@@ -255,7 +255,6 @@ def render_meet_center_view(
         ]
     )
 
-    # Resolve persistent Home/Away team and lane assignment config for the active meet
     home_team_cfg: Team | None = None
     away_team_cfg: Team | None = None
     home_lanes_parity = "Odd Lanes (1, 3, 5...)"
@@ -267,15 +266,36 @@ def render_meet_center_view(
             if e.team_id in team_map and e.team_id not in meet_team_ids_in_entries:
                 meet_team_ids_in_entries.append(e.team_id)
 
-        default_home_obj = (
-            selected_team
-            if (selected_team and selected_team.id in team_map)
-            else (team_map[meet_team_ids_in_entries[0]] if meet_team_ids_in_entries else teams[0])
-        )
-        default_away_obj = next(
-            (team_map[tid] for tid in meet_team_ids_in_entries if tid != default_home_obj.id),
-            next((t for t in teams if t.id != default_home_obj.id), default_home_obj),
-        )
+        meet_title_lower = (selected_meet.name or "").lower()
+        title_matched_teams: list[Team] = []
+        for t in teams:
+            code_l = (t.code or "").strip().lower()
+            name_l = (t.name or "").strip().lower()
+            short_name = name_l.split(" high")[0].split(" swim")[0].strip()
+            if (code_l and f" {code_l} " in f" {meet_title_lower} ") or (
+                short_name and len(short_name) >= 3 and short_name in meet_title_lower
+            ):
+                title_matched_teams.append(t)
+
+        if len(title_matched_teams) >= 2:
+            default_home_obj = title_matched_teams[0]
+            default_away_obj = title_matched_teams[1]
+        elif len(title_matched_teams) == 1:
+            default_home_obj = title_matched_teams[0]
+            default_away_obj = next(
+                (team_map[tid] for tid in meet_team_ids_in_entries if tid != default_home_obj.id),
+                next((t for t in teams if t.id != default_home_obj.id), default_home_obj),
+            )
+        else:
+            default_home_obj = (
+                selected_team
+                if (selected_team and selected_team.id in team_map)
+                else (team_map[meet_team_ids_in_entries[0]] if meet_team_ids_in_entries else teams[0])
+            )
+            default_away_obj = next(
+                (team_map[tid] for tid in meet_team_ids_in_entries if tid != default_home_obj.id),
+                next((t for t in teams if t.id != default_home_obj.id), default_home_obj),
+            )
 
         home_id_key = f"meet_home_team_id_{selected_meet.id}"
         away_id_key = f"meet_away_team_id_{selected_meet.id}"
