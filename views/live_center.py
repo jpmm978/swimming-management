@@ -41,27 +41,73 @@ def _format_public_athlete_name(athlete: Athlete | None, visibility: NameVisibil
     return f"{first} {last}".strip() or "Swimmer"
 
 
-def _render_striped_table(headers: list[str], rows: list[list[str]], right_align_cols: set[int] | None = None) -> None:
+def _status_pill(text: str, kind: str = "neutral") -> str:
+    styles = {
+        "podium": ("#fef3c7", "#92400e", "#fcd34d"),
+        "best": ("#dcfce7", "#166534", "#86efac"),
+        "upcoming": ("#e0f2fe", "#075985", "#bae6fd"),
+        "muted": ("#f1f5f9", "#475569", "#cbd5e1"),
+        "alert": ("#fee2e2", "#991b1b", "#fca5a5"),
+        "neutral": ("#f8fafc", "#1e293b", "#cbd5e1"),
+    }
+    bg, fg, border = styles.get(kind, styles["neutral"])
+    return (
+        f"<span style='display:inline-block;background:{bg};color:{fg};border:1px solid {border};"
+        f"border-radius:999px;padding:0.1rem 0.48rem;font-size:0.74rem;font-weight:600;"
+        f"letter-spacing:0.01em;white-space:nowrap;'>{html.escape(text)}</span>"
+    )
+
+
+def _render_striped_table(
+    headers: list[str],
+    rows: list[list[str]],
+    *,
+    right_align_cols: set[int] | None = None,
+    center_align_cols: set[int] | None = None,
+    bold_cols: set[int] | None = None,
+    html_cols: set[int] | None = None,
+) -> None:
     right_cols = right_align_cols or set()
+    center_cols = center_align_cols or set()
+    bold_set = bold_cols or set()
+    raw_html_cols = html_cols or set()
+
+    def _align_for(idx: int) -> str:
+        if idx in right_cols:
+            return "right"
+        if idx in center_cols:
+            return "center"
+        return "left"
+
     th_cells = "".join(
-        f"<th style='padding:0.45rem 0.65rem;text-align:{'right' if idx in right_cols else 'left'};"
-        f"font-size:0.8rem;font-weight:700;color:#1e293b;background:#e2e8f0;border-bottom:1px solid #cbd5e1;'>"
-        f"{html.escape(h)}</th>"
+        f"<th style='padding:0.5rem 0.7rem;text-align:{_align_for(idx)};"
+        f"font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;"
+        f"font-size:0.75rem;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;"
+        f"color:#334155;background:linear-gradient(180deg,#f8fafc 0%,#eef2f6 100%);"
+        f"border-bottom:1.5px solid #cbd5e1;'>{html.escape(h)}</th>"
         for idx, h in enumerate(headers)
     )
+
     body_tr: list[str] = []
     for r_idx, row in enumerate(rows):
-        row_bg = "#ffffff" if r_idx % 2 == 0 else "#f1f5f9"
-        td_cells = "".join(
-            f"<td style='padding:0.4rem 0.65rem;text-align:{'right' if c_idx in right_cols else 'left'};"
-            f"font-size:0.85rem;color:#0f172a;border-bottom:1px solid #e2e8f0;'>"
-            f"{html.escape(cell)}</td>"
-            for c_idx, cell in enumerate(row)
+        row_bg = "#ffffff" if r_idx % 2 == 0 else "#f8fafc"
+        td_cells: list[str] = []
+        for c_idx, cell in enumerate(row):
+            weight = "600" if c_idx in bold_set else "400"
+            content = cell if c_idx in raw_html_cols else html.escape(cell)
+            td_cells.append(
+                f"<td style='padding:0.46rem 0.7rem;text-align:{_align_for(c_idx)};"
+                f"font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;"
+                f"font-size:0.86rem;font-weight:{weight};font-variant-numeric:tabular-nums;"
+                f"color:#0f172a;border-bottom:1px solid #e2e8f0;'>{content}</td>"
+            )
+        body_tr.append(
+            f"<tr style='background:{row_bg};transition:background 0.12s ease;'>{''.join(td_cells)}</tr>"
         )
-        body_tr.append(f"<tr style='background:{row_bg};'>{td_cells}</tr>")
 
     table_html = (
-        "<div style='overflow-x:auto;border:1px solid #cbd5e1;border-radius:8px;margin-bottom:0.75rem;'>"
+        "<div style='overflow-x:auto;border:1px solid #cbd5e1;border-radius:10px;"
+        "box-shadow:0 1px 2px rgba(15,23,42,0.04);margin-bottom:0.85rem;'>"
         "<table style='width:100%;border-collapse:collapse;'>"
         f"<thead><tr>{th_cells}</tr></thead>"
         f"<tbody>{''.join(body_tr)}</tbody>"
@@ -244,9 +290,11 @@ def render_live_center_view(
     if mode == "Facility Scoreboard / Lobby Display":
         st.markdown(
             f"""
-            <div style="background:#0b2545;color:#fff;padding:1.25rem 1.5rem;border-radius:12px;margin-bottom:1rem;">
-              <div style="font-size:1.5rem;font-weight:800;">{html.escape(snapshot.meet_name)}</div>
-              <div style="font-size:1rem;opacity:0.9;">
+            <div style="background:linear-gradient(135deg,#082f49 0%,#0c4a6e 60%,#0369a1 100%);
+                        color:#fff;padding:1.25rem 1.5rem;border-radius:12px;margin-bottom:1rem;
+                        box-shadow:0 4px 12px rgba(8,47,73,0.18);">
+              <div style="font-size:1.5rem;font-weight:800;letter-spacing:-0.01em;">{html.escape(snapshot.meet_name)}</div>
+              <div style="font-size:0.95rem;opacity:0.92;margin-top:0.2rem;">
                 {html.escape(snapshot.meet_date)} · {html.escape(snapshot.course)} ({snapshot.lane_count} Lanes) ·
                 Events Scored: {snapshot.completed_events} / {snapshot.total_scheduled_events} ·
                 Status: {html.escape(snapshot.meet_status.upper())}
@@ -284,11 +332,14 @@ def render_live_center_view(
                         r.competitor_display,
                         r.mark_display,
                         r.points_display,
-                        r.verification_badge,
+                        _status_pill(r.verification_badge, "best" if "official" in r.verification_badge.lower() else "neutral"),
                     ]
                     for r in snapshot.rows[-18:]
                 ],
                 right_align_cols={4, 5},
+                center_align_cols={1, 6},
+                bold_cols={4, 5},
+                html_cols={6},
             )
         else:
             st.info("No results published yet.")
@@ -298,10 +349,13 @@ def render_live_center_view(
             last_row = snapshot.rows[-1]
             latest_ev_text = f"#{last_row.event_number} {last_row.event_name}"
 
-        st.caption(
-            f"**{snapshot.meet_name}** · {snapshot.meet_date} · "
-            f"Progress: **{snapshot.completed_events}/{snapshot.total_scheduled_events}** events · "
-            f"Latest: **{latest_ev_text}**"
+        st.markdown(
+            f"<div style='background:#f0f9ff;border:1px solid #bae6fd;border-radius:10px;"
+            f"padding:0.55rem 0.85rem;margin-bottom:0.75rem;color:#0c4a6e;font-size:0.9rem;'>"
+            f"<strong>{html.escape(snapshot.meet_name)}</strong> · {html.escape(snapshot.meet_date)} · "
+            f"Progress: <strong>{snapshot.completed_events}/{snapshot.total_scheduled_events}</strong> events · "
+            f"Latest: <strong>{html.escape(latest_ev_text)}</strong></div>",
+            unsafe_allow_html=True,
         )
 
         s1, s2 = st.columns(2)
@@ -410,20 +464,39 @@ def render_live_center_view(
                 res = None
 
             if res is None:
-                return [ev_label, role_txt, slot_txt, seed_txt, "Upcoming", "—", "—", "—"]
+                return [
+                    ev_label,
+                    role_txt,
+                    slot_txt,
+                    seed_txt,
+                    _status_pill("Upcoming", "upcoming"),
+                    "—",
+                    "—",
+                    "—",
+                ]
 
             if res.state == ResultState.DISQUALIFIED:
-                res_txt, pl_txt = "DQ", "DQ"
+                res_txt, pl_pill = _status_pill("DQ", "alert"), _status_pill("DQ", "alert")
             elif res.state == ResultState.SCRATCH:
-                res_txt, pl_txt = "SCR", "—"
+                res_txt, pl_pill = _status_pill("SCR", "muted"), "—"
             elif spec and spec.is_diving and res.diving_score is not None:
-                res_txt = f"{Decimal(str(res.diving_score)):.2f}"
-                pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+                res_txt = html.escape(f"{Decimal(str(res.diving_score)):.2f}")
+                if e.is_exhibition:
+                    pl_pill = _status_pill("EXH", "muted")
+                elif res.place in (1, 2, 3):
+                    pl_pill = _status_pill(str(res.place), "podium")
+                else:
+                    pl_pill = html.escape(str(res.place)) if res.place else "—"
             else:
-                res_txt = format_time_ms(res.final_time_ms) if res.final_time_ms else "—"
-                pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+                res_txt = html.escape(format_time_ms(res.final_time_ms)) if res.final_time_ms else "—"
+                if e.is_exhibition:
+                    pl_pill = _status_pill("EXH", "muted")
+                elif res.place in (1, 2, 3):
+                    pl_pill = _status_pill(str(res.place), "podium")
+                else:
+                    pl_pill = html.escape(str(res.place)) if res.place else "—"
 
-            note_txt = "Official" if res.state == ResultState.OFFICIAL else "Prelim"
+            note_html = html.escape("Official" if res.state == ResultState.OFFICIAL else "Prelim")
             if (
                 not e.is_relay
                 and not (spec and spec.is_diving)
@@ -434,20 +507,20 @@ def render_live_center_view(
                 prior_best = best_prior_ms.get((target_aid, e.event_code))
                 if prior_best and res.final_time_ms < prior_best:
                     drop_ms = prior_best - res.final_time_ms
-                    note_txt = f"Best Time (-{format_time_ms(drop_ms)})"
+                    note_html = _status_pill(f"Best -{format_time_ms(drop_ms)}", "best")
                 elif e.seed_time_ms and res.final_time_ms < e.seed_time_ms:
                     drop_ms = e.seed_time_ms - res.final_time_ms
-                    note_txt = f"Seed Drop (-{format_time_ms(drop_ms)})"
+                    note_html = _status_pill(f"Drop -{format_time_ms(drop_ms)}", "best")
 
             return [
-                ev_label,
-                role_txt,
-                slot_txt,
-                seed_txt,
+                html.escape(ev_label),
+                html.escape(role_txt),
+                html.escape(slot_txt),
+                html.escape(seed_txt),
                 res_txt,
-                pl_txt,
-                f"{Decimal(str(res.points_awarded or '0.00')):.2f}",
-                note_txt,
+                pl_pill,
+                html.escape(f"{Decimal(str(res.points_awarded or '0.00')):.2f}"),
+                note_html,
             ]
 
         if sub_view == "My Followed Swimmers":
@@ -477,10 +550,11 @@ def render_live_center_view(
                     sw_entries.sort(key=lambda item: ev_order.get(item.event_code, 999))
 
                     st.markdown(
-                        f"<div style='background:#f8fafc;border-left:4px solid #0284c7;padding:0.45rem 0.75rem;"
-                        f"border-radius:6px;margin:0.65rem 0 0.35rem 0;'>"
-                        f"<strong style='font-size:1.05rem;'>{html.escape(disp_name)}</strong> "
-                        f"<span style='color:#475569;font-size:0.88rem;'>({html.escape(tm_badge)})</span>"
+                        f"<div style='background:linear-gradient(90deg,#f0f9ff 0%,#f8fafc 100%);"
+                        f"border:1px solid #e2e8f0;border-left:4px solid #0284c7;padding:0.5rem 0.8rem;"
+                        f"border-radius:8px;margin:0.7rem 0 0.35rem 0;'>"
+                        f"<strong style='font-size:1.05rem;color:#0f172a;'>{html.escape(disp_name)}</strong> "
+                        f"<span style='color:#475569;font-size:0.88rem;'>· {html.escape(tm_badge)}</span>"
                         f"</div>",
                         unsafe_allow_html=True,
                     )
@@ -489,6 +563,9 @@ def render_live_center_view(
                             ["Event", "Entry", "Heat / Lane", "Seed", "Result", "Place", "Pts", "Note"],
                             [_build_swimmer_event_row(e, aid) for e in sw_entries],
                             right_align_cols={3, 4, 6},
+                            center_align_cols={5, 7},
+                            bold_cols={0, 4, 6},
+                            html_cols={0, 1, 2, 3, 4, 5, 6, 7},
                         )
                     else:
                         st.caption("No events entered for this swimmer yet.")
@@ -512,8 +589,9 @@ def render_live_center_view(
 
                     for ev_hdr, ev_r_list in grouped_by_ev.items():
                         st.markdown(
-                            f"<div style='background:#f1f5f9;border-left:4px solid #0f172a;padding:0.4rem 0.7rem;"
-                            f"border-radius:6px;margin:0.7rem 0 0.35rem 0;font-weight:700;color:#0f172a;'>"
+                            f"<div style='background:linear-gradient(90deg,#f1f5f9 0%,#f8fafc 100%);"
+                            f"border:1px solid #e2e8f0;border-left:4px solid #0f172a;padding:0.45rem 0.75rem;"
+                            f"border-radius:8px;margin:0.75rem 0 0.35rem 0;font-weight:700;color:#0f172a;'>"
                             f"{html.escape(ev_hdr)}</div>",
                             unsafe_allow_html=True,
                         )
@@ -521,16 +599,25 @@ def render_live_center_view(
                             ["Place", "Team", "Competitor", "Result", "Pts", "Status"],
                             [
                                 [
-                                    r.place_display,
-                                    _full_team_label(r.team_code),
-                                    r.competitor_display,
-                                    r.mark_display,
-                                    r.points_display,
-                                    r.verification_badge,
+                                    _status_pill(
+                                        r.place_display,
+                                        "podium" if r.place_display in {"1", "2", "3"} else "neutral",
+                                    ),
+                                    html.escape(_full_team_label(r.team_code)),
+                                    html.escape(r.competitor_display),
+                                    html.escape(r.mark_display),
+                                    html.escape(r.points_display),
+                                    _status_pill(
+                                        r.verification_badge,
+                                        "best" if "official" in r.verification_badge.lower() else "neutral",
+                                    ),
                                 ]
                                 for r in ev_r_list
                             ],
                             right_align_cols={3, 4},
+                            center_align_cols={0, 5},
+                            bold_cols={2, 3, 4},
+                            html_cols={0, 1, 2, 3, 4, 5},
                         )
             else:
                 target_spec = next(
@@ -559,8 +646,9 @@ def render_live_center_view(
 
                     for h_num in sorted(heats_grouped.keys()):
                         st.markdown(
-                            f"<div style='background:#f8fafc;border-left:4px solid #0284c7;padding:0.35rem 0.65rem;"
-                            f"border-radius:6px;margin:0.6rem 0 0.3rem 0;font-weight:700;color:#0f172a;'>"
+                            f"<div style='background:#f0f9ff;border:1px solid #e0f2fe;"
+                            f"border-left:4px solid #0284c7;padding:0.38rem 0.7rem;"
+                            f"border-radius:8px;margin:0.65rem 0 0.3rem 0;font-weight:700;color:#0c4a6e;'>"
                             f"Heat {h_num}</div>",
                             unsafe_allow_html=True,
                         )
@@ -586,35 +674,64 @@ def render_live_center_view(
                                 res = None
 
                             if res is None:
-                                mark_txt, pl_txt, pts_txt = "Upcoming", "—", "—"
+                                mark_html = _status_pill("Upcoming", "upcoming")
+                                pl_html = "—"
+                                pts_txt = "—"
                             elif res.state == ResultState.DISQUALIFIED:
-                                mark_txt, pl_txt, pts_txt = "DQ", "DQ", "0.00"
+                                mark_html = _status_pill("DQ", "alert")
+                                pl_html = _status_pill("DQ", "alert")
+                                pts_txt = "0.00"
                             elif res.state == ResultState.SCRATCH:
-                                mark_txt, pl_txt, pts_txt = "SCR", "—", "0.00"
+                                mark_html = _status_pill("SCR", "muted")
+                                pl_html = "—"
+                                pts_txt = "0.00"
                             elif target_spec and target_spec.is_diving and res.diving_score is not None:
-                                mark_txt = f"{Decimal(str(res.diving_score)):.2f}"
-                                pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+                                mark_html = html.escape(f"{Decimal(str(res.diving_score)):.2f}")
+                                pl_html = (
+                                    _status_pill("EXH", "muted")
+                                    if e.is_exhibition
+                                    else _status_pill(str(res.place), "podium")
+                                    if res.place in (1, 2, 3)
+                                    else html.escape(str(res.place))
+                                    if res.place
+                                    else "—"
+                                )
                                 pts_txt = f"{Decimal(str(res.points_awarded or '0.00')):.2f}"
                             else:
-                                mark_txt = format_time_ms(res.final_time_ms) if res.final_time_ms else "—"
-                                pl_txt = "EXH" if e.is_exhibition else (str(res.place) if res.place else "—")
+                                mark_html = html.escape(format_time_ms(res.final_time_ms)) if res.final_time_ms else "—"
+                                pl_html = (
+                                    _status_pill("EXH", "muted")
+                                    if e.is_exhibition
+                                    else _status_pill(str(res.place), "podium")
+                                    if res.place in (1, 2, 3)
+                                    else html.escape(str(res.place))
+                                    if res.place
+                                    else "—"
+                                )
                                 pts_txt = f"{Decimal(str(res.points_awarded or '0.00')):.2f}"
 
                             h_display_rows.append(
                                 [
-                                    str(l_num),
-                                    tm_name,
-                                    comp_label,
-                                    "—" if (target_spec and target_spec.is_diving) else format_time_ms(e.seed_time_ms),
-                                    mark_txt,
-                                    pl_txt,
-                                    pts_txt,
+                                    html.escape(str(l_num)),
+                                    html.escape(tm_name),
+                                    html.escape(comp_label),
+                                    html.escape(
+                                        "—"
+                                        if (target_spec and target_spec.is_diving)
+                                        else format_time_ms(e.seed_time_ms)
+                                    ),
+                                    mark_html,
+                                    pl_html,
+                                    html.escape(pts_txt),
                                 ]
                             )
                         _render_striped_table(
                             ["Lane", "Team", "Swimmer / Relay", "Seed", "Result", "Place", "Pts"],
                             h_display_rows,
                             right_align_cols={3, 4, 6},
+                            center_align_cols={0, 5},
+                            bold_cols={2, 4, 6},
+                            html_cols={0, 1, 2, 3, 4, 5, 6},
                         )
 
     if can_manage_pub and active_user:
