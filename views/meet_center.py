@@ -660,8 +660,18 @@ def render_meet_center_view(
             else home_team_cfg
         )
 
+        meet_team_ids_ordered: list[int] = []
+        for cfg_t in (home_team_cfg, away_team_cfg):
+            if cfg_t is not None and cfg_t.id in team_map and cfg_t.id not in meet_team_ids_ordered:
+                meet_team_ids_ordered.append(cfg_t.id)
+        for e in db_entries:
+            if e.team_id in team_map and e.team_id not in meet_team_ids_ordered:
+                meet_team_ids_ordered.append(e.team_id)
+        meet_teams = [team_map[tid] for tid in meet_team_ids_ordered] or teams
+        meet_team_id_set = {t.id for t in meet_teams}
+
         with tab_entries:
-            if active_user and not selected_meet.is_locked and teams:
+            if active_user and not selected_meet.is_locked and meet_teams:
                 with st.expander("1. Event Lane-by-Lane Seeding (Select Swimmer Per Lane)", expanded=True):
                     ev_top1, ev_top2, ev_top3 = st.columns([2.1, 0.8, 1.3])
                     lane_ev = ev_top1.selectbox(
@@ -679,11 +689,11 @@ def render_meet_center_view(
                             key=f"lane_builder_heat_{selected_meet.id}",
                         )
                     )
-                    team_filter_opts: list[Team | None] = [None] + teams
+                    team_filter_opts: list[Team | None] = [None] + meet_teams
                     lane_team_filter = ev_top3.selectbox(
                         "Swimmer Filter",
                         options=team_filter_opts,
-                        format_func=lambda t: "All Teams (Eligible Gender)" if t is None else f"{t.code} — {t.name}",
+                        format_func=lambda t: "All Meet Teams (Eligible Gender)" if t is None else f"{t.code} — {t.name}",
                         key=f"lane_builder_team_filter_{selected_meet.id}",
                     )
                     default_exh_for_heat = lane_heat != 1
@@ -701,7 +711,10 @@ def render_meet_center_view(
                         allowed_ids = athlete_ids_by_team.get(lane_team_filter.id, set())
                         eligible_pool = [a for a in athletes if a.id in allowed_ids and _ev_gender_ok(a)]
                     else:
-                        eligible_pool = [a for a in athletes if _ev_gender_ok(a)]
+                        meet_allowed_ids: set[int] = set()
+                        for tid in meet_team_id_set:
+                            meet_allowed_ids.update(athlete_ids_by_team.get(tid, set()))
+                        eligible_pool = [a for a in athletes if a.id in meet_allowed_ids and _ev_gender_ok(a)]
 
                     existing_ev_rows = _get_seeded_rows_for_event(
                         lane_ev.code,
@@ -870,7 +883,7 @@ def render_meet_center_view(
                                             ath_obj.id,
                                             lane_team_filter.id
                                             if lane_team_filter
-                                            else (home_team_cfg.id if home_team_cfg else teams[0].id),
+                                            else (home_team_cfg.id if home_team_cfg else meet_teams[0].id),
                                         )
                                         if existing_ath_entry is not None:
                                             existing_ath_entry.team_id = resolved_team_id
@@ -918,10 +931,15 @@ def render_meet_center_view(
 
                 with st.expander("2. Individual Event Checkboxes (By Swimmer)", expanded=False):
                     sw_c1, sw_c2 = st.columns([1.4, 2.0])
+                    default_m_idx = (
+                        meet_teams.index(home_team_cfg)
+                        if (home_team_cfg and home_team_cfg in meet_teams)
+                        else 0
+                    )
                     matrix_team = sw_c1.selectbox(
                         "Entry Team",
-                        options=teams,
-                        index=teams.index(home_team_cfg) if home_team_cfg in teams else 0,
+                        options=meet_teams,
+                        index=default_m_idx,
                         format_func=lambda t: f"{t.name} ({t.code})",
                         key="matrix_entry_team",
                     )
@@ -1095,10 +1113,15 @@ def render_meet_center_view(
 
                 with st.expander("3. Relay Squad Builder (A, B, C, D — Select 4 Swimmers)", expanded=True):
                     rc1, rc2, rc3, rc4 = st.columns([1.3, 1.8, 0.8, 1.0])
+                    default_r_idx = (
+                        meet_teams.index(home_team_cfg)
+                        if (home_team_cfg and home_team_cfg in meet_teams)
+                        else 0
+                    )
                     relay_team = rc1.selectbox(
                         "Relay Team",
-                        options=teams,
-                        index=teams.index(home_team_cfg) if home_team_cfg in teams else 0,
+                        options=meet_teams,
+                        index=default_r_idx,
                         format_func=lambda t: f"{t.name} ({t.code})",
                         key="relay_squad_team",
                     )
