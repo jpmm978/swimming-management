@@ -208,7 +208,7 @@ def _build_seeded_event_map(
     *,
     candidates: list[EntryCandidate],
     lane_count: int,
-    seeding_mode: str = "Dual-Meet Odd / Even Lanes",
+    seeding_mode: str = "Manual / Entry Heat & Lane",
     odd_team_id: Optional[int] = None,
     even_team_id: Optional[int] = None,
     heat_lane_overrides: Optional[dict[int, dict[str, int]]] = None,
@@ -222,6 +222,51 @@ def _build_seeded_event_map(
         ev_entries = [c for c in candidates if c.event_code == ev.code]
         if not ev_entries:
             event_map[ev.code] = []
+            continue
+
+        has_manual_slot = any(
+            (int(c.entry_id) in overrides)
+            or (
+                db_attrs.get(int(c.entry_id), {}).get("heat_number") is not None
+                and db_attrs.get(int(c.entry_id), {}).get("lane_number") is not None
+            )
+            for c in ev_entries
+        )
+
+        if seeding_mode == "Manual / Entry Heat & Lane" or has_manual_slot:
+            rows: list[dict] = []
+            for idx, c in enumerate(ev_entries):
+                eid = int(c.entry_id)
+                ov = overrides.get(eid, {})
+                attrs = db_attrs.get(eid, {})
+                default_heat = (idx // max(1, lane_count)) + 1
+                default_lane = (idx % max(1, lane_count)) + 1
+                heat_val = int(
+                    ov.get(
+                        "heat",
+                        attrs.get("heat_number") if attrs.get("heat_number") is not None else default_heat,
+                    )
+                )
+                lane_val = int(
+                    ov.get(
+                        "lane",
+                        attrs.get("lane_number") if attrs.get("lane_number") is not None else default_lane,
+                    )
+                )
+                exh_val = bool(attrs.get("is_exhibition")) if "is_exhibition" in attrs else bool(c.is_exhibition)
+                rows.append(
+                    {
+                        "entry_id": eid,
+                        "heat": heat_val,
+                        "lane": lane_val,
+                        "team_code": c.team_code,
+                        "athlete_name": c.athlete_name,
+                        "seed_time": format_time_ms(c.seed_time_ms),
+                        "is_exhibition": exh_val,
+                    }
+                )
+            rows.sort(key=lambda r: (int(r["heat"]), int(r["lane"])))
+            event_map[ev.code] = rows
             continue
 
         if seeding_mode == "Dual-Meet Odd / Even Lanes" and odd_team_id is not None:
@@ -412,7 +457,7 @@ def render_meet_program_html(
     candidates: list[EntryCandidate],
     athlete_grad_map: Optional[dict[int, Optional[int]]] = None,
     athlete_name_map: Optional[dict[int, str]] = None,
-    seeding_mode: str = "Dual-Meet Odd / Even Lanes",
+    seeding_mode: str = "Manual / Entry Heat & Lane",
     odd_team_id: Optional[int] = None,
     even_team_id: Optional[int] = None,
     heat_lane_overrides: Optional[dict[int, dict[str, int]]] = None,
@@ -556,7 +601,7 @@ def render_timer_sheets_html(
     lane_count: int,
     candidates: list[EntryCandidate],
     version: str = "by_lane",
-    seeding_mode: str = "Dual-Meet Odd / Even Lanes",
+    seeding_mode: str = "Manual / Entry Heat & Lane",
     odd_team_id: Optional[int] = None,
     even_team_id: Optional[int] = None,
     heat_lane_overrides: Optional[dict[int, dict[str, int]]] = None,
@@ -728,7 +773,7 @@ def render_dual_meet_combined_scoresheet_html(
     candidates: list[EntryCandidate],
     scored_rows: list[ScoredPerformance],
     home_lanes_parity: str = "odd",
-    seeding_mode: str = "Dual-Meet Odd / Even Lanes",
+    seeding_mode: str = "Manual / Entry Heat & Lane",
     odd_team_id: Optional[int] = None,
     even_team_id: Optional[int] = None,
     heat_lane_overrides: Optional[dict[int, dict[str, int]]] = None,
@@ -806,6 +851,12 @@ def render_dual_meet_combined_scoresheet_html(
         seeded = event_seeded.get(ev.code, [])
 
         by_lane: dict[int, EntryCandidate] = {}
+        for r in seeded:
+            if int(r["heat"]) == 1:
+                ln = int(r["lane"])
+                c_obj = cand_by_id.get(int(r["entry_id"]))
+                if c_obj and ln not in by_lane:
+                    by_lane[ln] = c_obj
         for r in seeded:
             ln = int(r["lane"])
             c_obj = cand_by_id.get(int(r["entry_id"]))
