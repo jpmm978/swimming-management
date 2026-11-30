@@ -10,14 +10,10 @@ from importers.roster_importer import parse_hytek_sdif_roster, parse_roster_csv
 
 
 def _sync_active_team_state(new_team: Team) -> None:
-    """Updates session state so both the top bar and Team Center switch to new_team."""
+    """Updates session state keys safely without mutating already-rendered widget keys."""
     st.session_state["selected_team_id"] = new_team.id
     st.session_state["team_center_active_team_id"] = new_team.id
-    for key, val in list(st.session_state.items()):
-        if isinstance(val, Team) and ("team" in key.lower()):
-            st.session_state[key] = new_team
-        elif isinstance(val, int) and key.endswith("_team_id"):
-            st.session_state[key] = new_team.id
+    st.session_state["team_center_last_top_team_id"] = new_team.id
 
 
 def render_team_center_view(
