@@ -847,38 +847,36 @@ def render_dual_meet_combined_scoresheet_html(
 
     for ev in gender_events:
         ev_cands = [c for c in candidates if c.event_code == ev.code]
-        cand_by_id = {c.entry_id: c for c in ev_cands}
         seeded = event_seeded.get(ev.code, [])
 
-        by_lane: dict[int, EntryCandidate] = {}
+        seeded_lane_by_eid: dict[int, int] = {}
         for r in seeded:
-            if int(r["heat"]) == 1:
-                ln = int(r["lane"])
-                c_obj = cand_by_id.get(int(r["entry_id"]))
-                if c_obj and ln not in by_lane:
-                    by_lane[ln] = c_obj
-        for r in seeded:
-            ln = int(r["lane"])
-            c_obj = cand_by_id.get(int(r["entry_id"]))
-            if c_obj and ln not in by_lane:
-                by_lane[ln] = c_obj
+            eid_int = int(r["entry_id"])
+            if eid_int not in seeded_lane_by_eid:
+                seeded_lane_by_eid[eid_int] = int(r["lane"])
 
         home_ev_cands = [c for c in ev_cands if c.team_code == home_team_code]
         away_ev_cands = [c for c in ev_cands if c.team_code == away_team_code]
 
-        home_slots: list[tuple[int, Optional[EntryCandidate]]] = []
-        for idx, ln in enumerate(home_lanes):
-            c_match = by_lane.get(ln)
-            if c_match is None and not by_lane and idx < len(home_ev_cands):
-                c_match = home_ev_cands[idx]
-            home_slots.append((ln, c_match))
+        def _assign_team_to_lanes(
+            team_cands: list[EntryCandidate],
+            target_lanes: list[int],
+        ) -> list[tuple[int, Optional[EntryCandidate]]]:
+            lane_to_cand: dict[int, EntryCandidate] = {}
+            unplaced: list[EntryCandidate] = []
+            for c_obj in team_cands:
+                ln_pref = seeded_lane_by_eid.get(c_obj.entry_id)
+                if ln_pref in target_lanes and ln_pref not in lane_to_cand:
+                    lane_to_cand[ln_pref] = c_obj
+                else:
+                    unplaced.append(c_obj)
+            for ln in target_lanes:
+                if ln not in lane_to_cand and unplaced:
+                    lane_to_cand[ln] = unplaced.pop(0)
+            return [(ln, lane_to_cand.get(ln)) for ln in target_lanes]
 
-        away_slots: list[tuple[int, Optional[EntryCandidate]]] = []
-        for idx, ln in enumerate(away_lanes):
-            c_match = by_lane.get(ln)
-            if c_match is None and not by_lane and idx < len(away_ev_cands):
-                c_match = away_ev_cands[idx]
-            away_slots.append((ln, c_match))
+        home_slots = _assign_team_to_lanes(home_ev_cands, home_lanes)
+        away_slots = _assign_team_to_lanes(away_ev_cands, away_lanes)
 
         home_ev_pts = sum(
             (scored_by_entry[c.entry_id].points for c in home_ev_cands if c.entry_id in scored_by_entry),
