@@ -133,6 +133,9 @@ def _format_signed_delta_ms(delta_ms: int) -> str:
     sign = "-" if delta_ms < 0 else "+"
     return f"{sign}{format_time_ms(abs(delta_ms))}"
 
+def _load_team_marks(repo: SwimRepository, team_id: int) -> list[VerifiedSwimMark]:
+    marks, _ = _load_team_performances(repo, team_id)
+    return marks
 
 def _load_team_performances(repo: SwimRepository, team_id: int) -> tuple[list[VerifiedSwimMark], list[DetailedSwimPerformance]]:
     with repo.session() as session:
