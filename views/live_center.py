@@ -7,7 +7,12 @@ from sqlalchemy import select
 import streamlit as st
 
 from core_logic.live_feed import build_live_meet_snapshot
-from core_logic.meet_engine import EVENT_BY_CODE, MIAA_STANDARD_EVENTS, format_time_ms
+from core_logic.meet_engine import (
+    EVENT_BY_CODE,
+    MIAA_STANDARD_EVENTS,
+    format_time_ms,
+    parse_time_to_ms,
+)
 from db.repository import MEET_OP_ROLES, OFFICIAL_ROLES, SwimRepository
 from db.schema import (
     Athlete,
@@ -45,6 +50,7 @@ def _status_pill(text: str, kind: str = "neutral") -> str:
     styles = {
         "podium": ("#fef3c7", "#92400e", "#fcd34d"),
         "best": ("#dcfce7", "#166534", "#86efac"),
+        "qual": ("#e0f2fe", "#0369a1", "#7dd3fc"),
         "upcoming": ("#e0f2fe", "#075985", "#bae6fd"),
         "muted": ("#f1f5f9", "#475569", "#cbd5e1"),
         "alert": ("#fee2e2", "#991b1b", "#fca5a5"),
@@ -56,6 +62,32 @@ def _status_pill(text: str, kind: str = "neutral") -> str:
         f"border-radius:999px;padding:0.1rem 0.48rem;font-size:0.74rem;font-weight:600;"
         f"letter-spacing:0.01em;white-space:nowrap;'>{html.escape(text)}</span>"
     )
+
+
+def _qualifying_badge_html(
+    *,
+    event_code: str,
+    final_time_ms: int | None,
+    state: ResultState,
+    is_relay: bool,
+    cutoffs_ms: dict[str, int],
+) -> str:
+    spec = EVENT_BY_CODE.get(event_code)
+    if spec and spec.is_diving:
+        return ""
+    if state in (ResultState.DISQUALIFIED, ResultState.SCRATCH):
+        return ""
+    if not final_time_ms or final_time_ms <= 0:
+        return ""
+
+    cutoff_ms = cutoffs_ms.get(event_code)
+    if cutoff_ms is None or cutoff_ms <= 0:
+        return ""
+
+    if final_time_ms <= cutoff_ms:
+        label = "Relay Cut" if is_relay else "Qualifying"
+        return _status_pill(label, "qual")
+    return ""
 
 
 def _render_striped_table(
@@ -274,6 +306,9 @@ def render_live_center_view(
     team_name_by_code: dict[str, str] = ctx["team_name_by_code"]
     can_manage_pub = bool(active_roles & (MEET_OP_ROLES | OFFICIAL_ROLES))
 
+    cutoffs_key = f"live_cutoff_ms_meet_{selected_meet.id}"
+    cutoffs_ms: dict[str, int] = st.session_state.setdefault(cutoffs_key, {})
+
     def _full_team_label(code: str) -> str:
         return team_name_by_code.get(code, code)
 
@@ -286,6 +321,54 @@ def render_live_center_view(
         options=["Spectator & Mobile View", "Facility Scoreboard / Lobby Display"],
         horizontal=True,
     )
+
+    with st.expander("Event Cutoff Times (Qualifying Standards)", expanded=False):
+        st.caption(
+            "Enter a cutoff time for an event (e.g., `25.50` or `1:02.40`). "
+            "Swims at or faster than the cutoff display a qualifying badge; swims above the cutoff show no qualifying label."
+        )
+        timed_events = [ev for ev in MIAA_STANDARD_EVENTS if not ev.is_diving]
+        co_c1, co_c2, co_c3 = st.columns([2.2, 1.2, 1.2])
+        cutoff_ev = co_c1.selectbox(
+            "Event",
+            options=timed_events,
+            format_func=lambda ev: f"#{ev.event_number} {ev.name}",
+            key=f"live_cutoff_ev_sel_{selected_meet.id}",
+        )
+        existing_cutoff_ms = cutoffs_ms.get(cutoff_ev.code)
+        cutoff_input_str = co_c2.text_input(
+            "Cutoff Time",
+            value=format_time_ms(existing_cutoff_ms) if existing_cutoff_ms else "",
+            placeholder="e.g., 25.50 or 1:02.40",
+            key=f"live_cutoff_val_in_{selected_meet.id}_{cutoff_ev.code}",
+        ).strip()
+        co_c3.markdown("<br>", unsafe_allow_html=True)
+        btn_set_cut, btn_clr_cut = co_c3.columns(2)
+        if btn_set_cut.button("Set Cut", key=f"live_set_cut_{selected_meet.id}_{cutoff_ev.code}"):
+            if not cutoff_input_str:
+                cutoffs_ms.pop(cutoff_ev.code, None)
+            else:
+                parsed_ms = parse_time_to_ms(cutoff_input_str)
+                if parsed_ms is None or parsed_ms <= 0:
+                    st.error("Enter a valid swim time (such as `25.50` or `1:02.40`).")
+                    st.stop()
+                cutoffs_ms[cutoff_ev.code] = parsed_ms
+            st.rerun()
+        if btn_clr_cut.button("Clear", key=f"live_clr_cut_{selected_meet.id}_{cutoff_ev.code}"):
+            cutoffs_ms.pop(cutoff_ev.code, None)
+            st.rerun()
+
+        if cutoffs_ms:
+            active_cut_pills = " · ".join(
+                f"**#{EVENT_BY_CODE[code].event_number} {EVENT_BY_CODE[code].name}**: `{format_time_ms(ms)}`"
+                for code, ms in sorted(
+                    cutoffs_ms.items(),
+                    key=lambda item: EVENT_BY_CODE[item[0]].event_number if item[0] in EVENT_BY_CODE else 999,
+                )
+                if code in EVENT_BY_CODE
+            )
+            if active_cut_pills:
+                st.markdown(f"Active Cutoffs: {active_cut_pills}")
 
     if mode == "Facility Scoreboard / Lobby Display":
         st.markdown(
@@ -465,10 +548,10 @@ def render_live_center_view(
 
             if res is None:
                 return [
-                    ev_label,
-                    role_txt,
-                    slot_txt,
-                    seed_txt,
+                    html.escape(ev_label),
+                    html.escape(role_txt),
+                    html.escape(slot_txt),
+                    html.escape(seed_txt),
                     _status_pill("Upcoming", "upcoming"),
                     "—",
                     "—",
@@ -496,7 +579,17 @@ def render_live_center_view(
                 else:
                     pl_pill = html.escape(str(res.place)) if res.place else "—"
 
-            note_html = html.escape("Official" if res.state == ResultState.OFFICIAL else "Prelim")
+            badges: list[str] = []
+            qual_badge = _qualifying_badge_html(
+                event_code=e.event_code,
+                final_time_ms=res.final_time_ms,
+                state=res.state,
+                is_relay=e.is_relay,
+                cutoffs_ms=cutoffs_ms,
+            )
+            if qual_badge:
+                badges.append(qual_badge)
+
             if (
                 not e.is_relay
                 and not (spec and spec.is_diving)
@@ -507,10 +600,13 @@ def render_live_center_view(
                 prior_best = best_prior_ms.get((target_aid, e.event_code))
                 if prior_best and res.final_time_ms < prior_best:
                     drop_ms = prior_best - res.final_time_ms
-                    note_html = _status_pill(f"Best -{format_time_ms(drop_ms)}", "best")
+                    badges.append(_status_pill(f"Best -{format_time_ms(drop_ms)}", "best"))
                 elif e.seed_time_ms and res.final_time_ms < e.seed_time_ms:
                     drop_ms = e.seed_time_ms - res.final_time_ms
-                    note_html = _status_pill(f"Drop -{format_time_ms(drop_ms)}", "best")
+                    badges.append(_status_pill(f"Drop -{format_time_ms(drop_ms)}", "best"))
+
+            if not badges:
+                badges.append(html.escape("Official" if res.state == ResultState.OFFICIAL else "Prelim"))
 
             return [
                 html.escape(ev_label),
@@ -520,7 +616,7 @@ def render_live_center_view(
                 res_txt,
                 pl_pill,
                 html.escape(f"{Decimal(str(res.points_awarded or '0.00')):.2f}"),
-                note_html,
+                " ".join(badges),
             ]
 
         if sub_view == "My Followed Swimmers":
@@ -560,7 +656,7 @@ def render_live_center_view(
                     )
                     if sw_entries:
                         _render_striped_table(
-                            ["Event", "Entry", "Heat / Lane", "Seed", "Result", "Place", "Pts", "Note"],
+                            ["Event", "Entry", "Heat / Lane", "Seed", "Result", "Place", "Pts", "Status"],
                             [_build_swimmer_event_row(e, aid) for e in sw_entries],
                             right_align_cols={3, 4, 6},
                             center_align_cols={5, 7},
@@ -572,6 +668,13 @@ def render_live_center_view(
         else:
             ev_options = ["All Scored Events"] + [f"#{e.event_number} {e.name}" for e in MIAA_STANDARD_EVENTS]
             chosen_ev = st.selectbox("Select Event", options=ev_options, key=f"live_ev_filter_{selected_meet.id}")
+
+            entry_by_id = {e.id: e for e in entries}
+            result_by_event_competitor: dict[tuple[str, str], OfficialResult] = {}
+            for r in snapshot.rows:
+                result_by_event_competitor[(r.event_code, r.competitor_display)] = results_by_entry.get(
+                    next((e.id for e in entries if e.event_code == r.event_code), -1)
+                )
 
             if chosen_ev == "All Scored Events":
                 filtered_rows = (
@@ -595,9 +698,36 @@ def render_live_center_view(
                             f"{html.escape(ev_hdr)}</div>",
                             unsafe_allow_html=True,
                         )
-                        _render_striped_table(
-                            ["Place", "Team", "Competitor", "Result", "Pts", "Status"],
-                            [
+                        all_ev_rows: list[list[str]] = []
+                        for r in ev_r_list:
+                            matched_res = next(
+                                (
+                                    results_by_entry.get(e.id)
+                                    for e in entries
+                                    if e.event_code == r.event_code
+                                    and e.id in results_by_entry
+                                    and format_time_ms(results_by_entry[e.id].final_time_ms) == r.mark_display
+                                ),
+                                None,
+                            )
+                            q_badge = ""
+                            if matched_res is not None:
+                                q_badge = _qualifying_badge_html(
+                                    event_code=r.event_code,
+                                    final_time_ms=matched_res.final_time_ms,
+                                    state=matched_res.state,
+                                    is_relay=False,
+                                    cutoffs_ms=cutoffs_ms,
+                                )
+                            status_cell = (
+                                f"{q_badge} {_status_pill(r.verification_badge, 'best' if 'official' in r.verification_badge.lower() else 'neutral')}".strip()
+                                if q_badge
+                                else _status_pill(
+                                    r.verification_badge,
+                                    "best" if "official" in r.verification_badge.lower() else "neutral",
+                                )
+                            )
+                            all_ev_rows.append(
                                 [
                                     _status_pill(
                                         r.place_display,
@@ -607,13 +737,12 @@ def render_live_center_view(
                                     html.escape(r.competitor_display),
                                     html.escape(r.mark_display),
                                     html.escape(r.points_display),
-                                    _status_pill(
-                                        r.verification_badge,
-                                        "best" if "official" in r.verification_badge.lower() else "neutral",
-                                    ),
+                                    status_cell,
                                 ]
-                                for r in ev_r_list
-                            ],
+                            )
+                        _render_striped_table(
+                            ["Place", "Team", "Competitor", "Result", "Pts", "Status"],
+                            all_ev_rows,
                             right_align_cols={3, 4},
                             center_align_cols={0, 5},
                             bold_cols={2, 3, 4},
@@ -698,7 +827,15 @@ def render_live_center_view(
                                 )
                                 pts_txt = f"{Decimal(str(res.points_awarded or '0.00')):.2f}"
                             else:
-                                mark_html = html.escape(format_time_ms(res.final_time_ms)) if res.final_time_ms else "—"
+                                time_str = format_time_ms(res.final_time_ms) if res.final_time_ms else "—"
+                                q_badge = _qualifying_badge_html(
+                                    event_code=e.event_code,
+                                    final_time_ms=res.final_time_ms,
+                                    state=res.state,
+                                    is_relay=e.is_relay,
+                                    cutoffs_ms=cutoffs_ms,
+                                )
+                                mark_html = f"{html.escape(time_str)} {q_badge}".strip()
                                 pl_html = (
                                     _status_pill("EXH", "muted")
                                     if e.is_exhibition
