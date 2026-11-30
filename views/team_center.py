@@ -8,6 +8,17 @@ from db.schema import Organization, Season, Team, User
 from importers.roster_importer import parse_hytek_sdif_roster, parse_roster_csv
 
 
+def _sync_active_team_state(new_team: Team) -> None:
+    """Updates session state so both the top bar and Team Center switch to new_team."""
+    st.session_state["selected_team_id"] = new_team.id
+    st.session_state["team_center_active_team_id"] = new_team.id
+    for key, val in list(st.session_state.items()):
+        if isinstance(val, Team) and ("team" in key.lower()):
+            st.session_state[key] = new_team
+        elif isinstance(val, int) and key.endswith("_team_id"):
+            st.session_state[key] = new_team.id
+
+
 def render_team_center_view(
     repo: SwimRepository,
     *,
@@ -17,15 +28,62 @@ def render_team_center_view(
     selected_season: Season | None,
 ) -> None:
     st.markdown("## Team Center")
-    if not (selected_org and selected_team and selected_season):
-        st.warning("Select an Organization, Team, and Season in the top context bar.")
+    if not (selected_org and selected_season):
+        st.warning("Select an Organization and Season in the top context bar.")
         return
 
-    st.caption(
-        f"**{selected_team.name} ({selected_team.code})** · "
-        f"Division: `{selected_team.division_label or 'Unassigned'}` · "
-        f"Season: **{selected_season.label}**"
+    with repo.session() as session:
+        org_teams = list(
+            session.scalars(
+                select(Team)
+                .where(Team.org_id == selected_org.id, Team.is_active.is_(True))
+                .order_by(Team.name)
+            ).all()
+        )
+        if not org_teams:
+            org_teams = list(
+                session.scalars(select(Team).where(Team.is_active.is_(True)).order_by(Team.name)).all()
+            )
+
+    team_by_id = {t.id: t for t in org_teams}
+    if not team_by_id and selected_team is None:
+        st.warning("No active teams found. Create a team below to get started.")
+        return
+
+    # Track top-bar changes while honoring newly created teams
+    last_top_key = "team_center_last_top_team_id"
+    active_tc_key = "team_center_active_team_id"
+
+    top_team_id = selected_team.id if (selected_team and selected_team.id in team_by_id) else None
+    if active_tc_key not in st.session_state or st.session_state[active_tc_key] not in team_by_id:
+        st.session_state[active_tc_key] = top_team_id or (org_teams[0].id if org_teams else None)
+    elif top_team_id is not None and st.session_state.get(last_top_key) != top_team_id:
+        st.session_state[active_tc_key] = top_team_id
+
+    st.session_state[last_top_key] = top_team_id
+
+    team_ids = [t.id for t in org_teams]
+    current_target_id = st.session_state[active_tc_key]
+    default_idx = team_ids.index(current_target_id) if current_target_id in team_ids else 0
+
+    hdr_c1, hdr_c2 = st.columns([2.2, 1.8])
+    chosen_team_id = hdr_c1.selectbox(
+        "Active Team for Roster & Import",
+        options=team_ids,
+        index=default_idx,
+        format_func=lambda tid: f"{team_by_id[tid].name} ({team_by_id[tid].code})",
+        key="team_center_target_team_select",
     )
+    st.session_state[active_tc_key] = chosen_team_id
+    st.session_state["selected_team_id"] = chosen_team_id
+    active_team = team_by_id[chosen_team_id]
+
+    with hdr_c2:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.caption(
+            f"Division: `{active_team.division_label or 'Unassigned'}` · "
+            f"Season: **{selected_season.label}**"
+        )
 
     if active_user is not None:
         with st.expander("Create New Team", expanded=False):
@@ -35,26 +93,35 @@ def render_team_center_view(
                 new_team_code = t2.text_input("Code / Abbr", placeholder="e.g., OPP", max_chars=10)
                 new_division = t3.text_input("Division", value="Division 1")
                 if st.form_submit_button("Create Team", type="primary"):
-                    try:
-                        created = repo.create_team(
-                            actor_user_id=active_user.id,
-                            org_id=selected_org.id,
-                            name=new_team_name,
-                            code=new_team_code,
-                            division_label=new_division or None,
-                        )
-                        st.session_state["selected_team_id"] = created.id
-                        st.success(f"Created team {created.name} ({created.code}).")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Could not create team: {exc}")
+                    if not new_team_name.strip() or not new_team_code.strip():
+                        st.error("Team Name and Code / Abbr are required.")
+                    else:
+                        try:
+                            created = repo.create_team(
+                                actor_user_id=active_user.id,
+                                org_id=selected_org.id,
+                                name=new_team_name.strip(),
+                                code=new_team_code.strip().upper(),
+                                division_label=new_division.strip() or None,
+                            )
+                            _sync_active_team_state(created)
+                            st.session_state["team_center_created_banner"] = (
+                                f"Created and switched to **{created.name} ({created.code})** — ready for roster upload."
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Could not create team: {exc}")
+
+    created_msg = st.session_state.pop("team_center_created_banner", None)
+    if created_msg:
+        st.success(created_msg)
 
     tab_roster, tab_import, tab_rollover = st.tabs(
         ["Active Roster & Add", "Import CSV / HY-TEK", "Season Rollover & Export"]
     )
 
     with tab_roster:
-        roster = repo.list_active_roster(selected_team.id, selected_season.id)
+        roster = repo.list_active_roster(active_team.id, selected_season.id)
         eligible_count = sum(1 for r in roster if r["eligibility_verified"])
         m1, m2, m3 = st.columns(3)
         m1.metric("Active Athletes", len(roster))
@@ -74,15 +141,15 @@ def render_team_center_view(
                     }
                     for r in roster
                 ],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         else:
-            st.info("No active athletes on this season roster yet.")
+            st.info(f"No active athletes on **{active_team.name} ({active_team.code})** for this season yet.")
 
         if active_user is not None:
             with st.expander("Add Single Athlete", expanded=False):
-                with st.form("team_center_add_athlete"):
+                with st.form(f"team_center_add_athlete_{active_team.id}"):
                     c1, c2, c3 = st.columns(3)
                     first_name = c1.text_input("First Name")
                     last_name = c2.text_input("Last Name")
@@ -99,7 +166,7 @@ def render_team_center_view(
                                 athlete = repo.add_athlete_to_roster(
                                     actor_user_id=active_user.id,
                                     org_id=selected_org.id,
-                                    team_id=selected_team.id,
+                                    team_id=active_team.id,
                                     season_id=selected_season.id,
                                     first_name=first_name,
                                     last_name=last_name,
@@ -108,7 +175,9 @@ def render_team_center_view(
                                     gender=gender or None,
                                     eligibility_verified=eligible,
                                 )
-                                st.success(f"Added {athlete.first_name} {athlete.last_name}.")
+                                st.success(
+                                    f"Added {athlete.first_name} {athlete.last_name} to {active_team.name} ({active_team.code})."
+                                )
                                 st.rerun()
                             except Exception as exc:
                                 st.error(f"Could not add athlete: {exc}")
@@ -123,7 +192,7 @@ def render_team_center_view(
                             f"{roster_by_id[aid]['last_name']}, {roster_by_id[aid]['first_name']} "
                             f"({roster_by_id[aid].get('grad_year') or '—'} · {roster_by_id[aid].get('gender') or '?'})"
                         ),
-                        key=f"edit_swimmer_sel_{selected_team.id}_{selected_season.id}",
+                        key=f"edit_swimmer_sel_{active_team.id}_{selected_season.id}",
                     )
                     cur_row = roster_by_id[selected_edit_id]
 
@@ -184,7 +253,7 @@ def render_team_center_view(
                                 grad_year=int(ed_grad),
                                 gender=ed_gender or None,
                                 preferred_name=ed_pref or None,
-                                team_id=selected_team.id,
+                                team_id=active_team.id,
                                 season_id=selected_season.id,
                                 eligibility_verified=ed_elig,
                                 roster_status=ed_status,
@@ -195,9 +264,22 @@ def render_team_center_view(
                             st.error(f"Could not update swimmer: {exc}")
 
     with tab_import:
+        st.info(
+            f"Importing roster into: **{active_team.name} ({active_team.code})** · "
+            f"Season: **{selected_season.label}**"
+        )
         st.markdown("Upload a CSV roster (`first_name, last_name, grad_year, gender, eligibility_verified`) or HY-TEK `.sd3` file.")
-        source_format = st.radio("Import Format", options=["CSV Roster", "HY-TEK SDIF (.sd3)"], horizontal=True)
-        uploaded = st.file_uploader("Select Roster File", type=["csv", "sd3", "txt"])
+        source_format = st.radio(
+            "Import Format",
+            options=["CSV Roster", "HY-TEK SDIF (.sd3)"],
+            horizontal=True,
+            key=f"import_fmt_{active_team.id}",
+        )
+        uploaded = st.file_uploader(
+            "Select Roster File",
+            type=["csv", "sd3", "txt"],
+            key=f"roster_uploader_{active_team.id}",
+        )
 
         if uploaded is not None:
             raw_text = uploaded.getvalue().decode("utf-8", errors="replace")
@@ -212,7 +294,10 @@ def render_team_center_view(
                     st.write(f"- {err}")
 
             if preview.valid_rows:
-                st.success(f"Validated {len(preview.valid_rows)} athlete row(s) ready for import.")
+                st.success(
+                    f"Validated {len(preview.valid_rows)} athlete row(s) ready for import into "
+                    f"**{active_team.name} ({active_team.code})**."
+                )
                 st.dataframe(
                     [
                         {
@@ -225,20 +310,25 @@ def render_team_center_view(
                         }
                         for r in preview.valid_rows
                     ],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
-                if active_user and st.button("Commit Roster Import", type="primary"):
+                if active_user and st.button(
+                    f"Commit Roster Import to {active_team.code}",
+                    type="primary",
+                    key=f"commit_import_{active_team.id}",
+                ):
                     try:
                         summary = repo.bulk_import_roster(
                             actor_user_id=active_user.id,
                             org_id=selected_org.id,
-                            team_id=selected_team.id,
+                            team_id=active_team.id,
                             season_id=selected_season.id,
                             rows=preview.valid_rows,
                         )
                         st.success(
-                            f"Import complete — Created: {summary['created_athletes']}, "
+                            f"Imported into **{active_team.name} ({active_team.code})** — "
+                            f"Created: {summary['created_athletes']}, "
                             f"Matched existing: {summary['matched_athletes']}, "
                             f"Added to season: {summary['added_rosters']}, "
                             f"Updated: {summary['updated_rosters']}."
@@ -249,11 +339,11 @@ def render_team_center_view(
 
     with tab_rollover:
         st.subheader("Export Current Roster")
-        csv_data = repo.export_roster_csv(selected_team.id, selected_season.id)
+        csv_data = repo.export_roster_csv(active_team.id, selected_season.id)
         st.download_button(
-            label=f"Download {selected_team.code} {selected_season.label} Roster CSV",
+            label=f"Download {active_team.code} {selected_season.label} Roster CSV",
             data=csv_data,
-            file_name=f"{selected_team.code.lower()}_{selected_season.label}_roster.csv",
+            file_name=f"{active_team.code.lower()}_{selected_season.label}_roster.csv",
             mime="text/csv",
         )
 
@@ -285,13 +375,13 @@ def render_team_center_view(
                     res = repo.rollover_season_roster(
                         actor_user_id=active_user.id,
                         org_id=selected_org.id,
-                        team_id=selected_team.id,
+                        team_id=active_team.id,
                         source_season_id=selected_season.id,
                         target_season_id=target_season.id,
                         graduating_cutoff_year=int(cutoff_year),
                     )
                     st.success(
-                        f"Rollover complete — Promoted: {res['promoted']}, "
+                        f"Rollover complete for **{active_team.code}** — Promoted: {res['promoted']}, "
                         f"Graduated skipped: {res['graduated_skipped']}, "
                         f"Already enrolled: {res['already_enrolled']}."
                     )
