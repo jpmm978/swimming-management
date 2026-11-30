@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from sqlalchemy import select
+import pandas as pd
+from sqlalchemy import delete, func, select
 import streamlit as st
 
 from db.repository import SwimRepository
-from db.schema import Organization, Season, Team, User
+from db.schema import Athlete, Entry, Organization, Season, SeasonRoster, Team, User
 from importers.roster_importer import parse_hytek_sdif_roster, parse_roster_csv
 
 
@@ -50,7 +51,6 @@ def render_team_center_view(
         st.warning("No active teams found. Create a team below to get started.")
         return
 
-    # Track top-bar changes while honoring newly created teams
     last_top_key = "team_center_last_top_team_id"
     active_tc_key = "team_center_active_team_id"
 
@@ -262,6 +262,134 @@ def render_team_center_view(
                             st.rerun()
                         except Exception as exc:
                             st.error(f"Could not update swimmer: {exc}")
+
+                with st.expander("Bulk Remove Athletes from Roster", expanded=False):
+                    st.caption(
+                        f"Check **Remove** next to any athletes to remove them from **{active_team.name} ({active_team.code})** "
+                        f"for **{selected_season.label}**, or use **Select All** below."
+                    )
+                    select_all_key = f"bulk_rm_select_all_{active_team.id}_{selected_season.id}"
+                    select_all_flag = st.checkbox(
+                        "Select All Athletes in Table",
+                        value=False,
+                        key=select_all_key,
+                    )
+
+                    bulk_rm_source = pd.DataFrame(
+                        [
+                            {
+                                "Remove": bool(select_all_flag),
+                                "athlete_id": int(r["athlete_id"]),
+                                "First Name": r["first_name"],
+                                "Last Name": r["last_name"],
+                                "Grad Year": r["grad_year"] or "",
+                                "Gender": r["gender"] or "",
+                            }
+                            for r in roster
+                        ]
+                    )
+
+                    with st.form(key=f"bulk_remove_roster_form_{active_team.id}_{selected_season.id}"):
+                        edited_rm_df = st.data_editor(
+                            bulk_rm_source,
+                            hide_index=True,
+                            width="stretch",
+                            disabled=["athlete_id", "First Name", "Last Name", "Grad Year", "Gender"],
+                            column_config={
+                                "Remove": st.column_config.CheckboxColumn("Remove", default=False),
+                                "athlete_id": st.column_config.NumberColumn("ID", width="small"),
+                            },
+                            key=f"bulk_rm_editor_{active_team.id}_{selected_season.id}_{select_all_flag}",
+                        )
+                        delete_orphans = st.checkbox(
+                            "Also delete swimmer profile if not on any other team/season and has no meet entries",
+                            value=True,
+                        )
+                        submitted_bulk_rm = st.form_submit_button(
+                            f"Remove Checked Athletes from {active_team.code}",
+                            type="primary",
+                        )
+
+                    if submitted_bulk_rm:
+                        target_ids = [
+                            int(row["athlete_id"])
+                            for _, row in edited_rm_df.iterrows()
+                            if bool(row["Remove"])
+                        ]
+                        if not target_ids:
+                            st.info("Check at least one athlete in the **Remove** column first.")
+                        else:
+                            removed_roster_rows = 0
+                            deleted_athlete_profiles = 0
+                            try:
+                                with repo.session() as session:
+                                    res_del = session.execute(
+                                        delete(SeasonRoster).where(
+                                            SeasonRoster.team_id == active_team.id,
+                                            SeasonRoster.season_id == selected_season.id,
+                                            SeasonRoster.athlete_id.in_(target_ids),
+                                        )
+                                    )
+                                    removed_roster_rows = int(res_del.rowcount or len(target_ids))
+
+                                    if delete_orphans:
+                                        remaining_rosters = {
+                                            aid
+                                            for (aid,) in session.execute(
+                                                select(SeasonRoster.athlete_id).where(
+                                                    SeasonRoster.athlete_id.in_(target_ids)
+                                                )
+                                            ).all()
+                                        }
+                                        existing_entries = {
+                                            aid
+                                            for (aid,) in session.execute(
+                                                select(Entry.athlete_id).where(
+                                                    Entry.athlete_id.in_(target_ids)
+                                                )
+                                            ).all()
+                                            if aid is not None
+                                        }
+                                        orphan_ids = [
+                                            aid
+                                            for aid in target_ids
+                                            if aid not in remaining_rosters and aid not in existing_entries
+                                        ]
+                                        if orphan_ids:
+                                            ath_del = session.execute(
+                                                delete(Athlete).where(Athlete.id.in_(orphan_ids))
+                                            )
+                                            deleted_athlete_profiles = int(ath_del.rowcount or len(orphan_ids))
+
+                                    repo.record_audit(
+                                        session,
+                                        action="roster.bulk_removed",
+                                        entity_type="team",
+                                        entity_id=active_team.id,
+                                        org_id=selected_org.id,
+                                        actor_user_id=active_user.id,
+                                        details={
+                                            "team_id": active_team.id,
+                                            "team_code": active_team.code,
+                                            "season_id": selected_season.id,
+                                            "removed_count": removed_roster_rows,
+                                            "deleted_profiles": deleted_athlete_profiles,
+                                            "athlete_ids": target_ids,
+                                        },
+                                    )
+                                    session.commit()
+
+                                st.success(
+                                    f"Removed {removed_roster_rows} athlete(s) from **{active_team.name} ({active_team.code})**"
+                                    + (
+                                        f" and cleaned up {deleted_athlete_profiles} unused athlete profile(s)."
+                                        if deleted_athlete_profiles
+                                        else "."
+                                    )
+                                )
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"Bulk remove failed: {exc}")
 
     with tab_import:
         st.info(
