@@ -130,7 +130,7 @@ def load_context_options(repo: SwimRepository) -> dict[str, Any]:
     with repo.session() as session:
         orgs = session.scalars(select(Organization).where(Organization.is_active.is_(True)).order_by(Organization.name)).all()
         teams = session.scalars(select(Team).where(Team.is_active.is_(True)).order_by(Team.code)).all()
-        seasons = session.scalars(select(Season).order_by(Season.id.desc())).all()
+        seasons = session.scalars(select(Season).order_by(Season.label.desc())).all()
         meets = session.scalars(select(Meet).order_by(Meet.meet_date.desc())).all()
         users = session.scalars(select(User).where(User.is_active.is_(True)).order_by(User.id)).all()
 
@@ -199,7 +199,7 @@ def render_dashboard(
     with c3:
         st.metric("Tracked Athletes", total_athletes)
     with c4:
-        st.metric("2026-27 Season", selected_season.label if selected_season else "—")
+        st.metric("Active Season", selected_season.label if selected_season else "—")
 
     st.divider()
     left_col, right_col = st.columns([1.4, 1])
@@ -227,14 +227,176 @@ def render_dashboard(
             st.caption(f"Signed in as `{active_user.display_name}` ({active_user.email})")
 
 
-def render_admin_center(repo: SwimRepository, selected_org: Organization | None) -> None:
-    st.markdown("## Administration Center")
-    with repo.session() as session:
-        stmt = select(AuditLog).order_by(AuditLog.id.desc()).limit(35)
-        if selected_org:
-            stmt = stmt.where(AuditLog.org_id == selected_org.id)
-        logs = session.scalars(stmt).all()
+def _create_season_record(
+    repo: SwimRepository,
+    *,
+    org_id: int,
+    actor_user_id: int | None,
+    label: str,
+    start_date: date,
+    end_date: date,
+) -> Season:
+    cleaned_label = label.strip()
+    if hasattr(repo, "create_season"):
+        return repo.create_season(
+            actor_user_id=actor_user_id,
+            org_id=org_id,
+            label=cleaned_label,
+            start_date=start_date,
+            end_date=end_date,
+        )
 
+    with repo.session() as session:
+        existing = session.scalar(
+            select(Season).where(Season.org_id == org_id, Season.label == cleaned_label)
+        )
+        if existing is not None:
+            return existing
+
+        season_kwargs: dict[str, Any] = {
+            "org_id": org_id,
+            "label": cleaned_label,
+        }
+        if hasattr(Season, "start_date"):
+            season_kwargs["start_date"] = start_date
+        if hasattr(Season, "end_date"):
+            season_kwargs["end_date"] = end_date
+        if hasattr(Season, "is_active"):
+            season_kwargs["is_active"] = True
+
+        new_season = Season(**season_kwargs)
+        session.add(new_season)
+        session.flush()
+        repo.record_audit(
+            session,
+            action="season.created",
+            entity_type="season",
+            entity_id=new_season.id,
+            org_id=org_id,
+            actor_user_id=actor_user_id,
+            details={
+                "label": cleaned_label,
+                "start_date": start_date.isoformat(),
+                "end_date": end_date.isoformat(),
+            },
+        )
+        session.commit()
+        session.refresh(new_season)
+        return new_season
+
+
+def render_admin_center(
+    repo: SwimRepository,
+    selected_org: Organization | None,
+    active_user: User | None = None,
+) -> None:
+    st.markdown("## Administration Center")
+    if not selected_org:
+        st.warning("Select an Organization in the top context bar first.")
+        return
+
+    st.subheader(f"Seasons — {selected_org.name}")
+    with repo.session() as session:
+        org_seasons = list(
+            session.scalars(
+                select(Season)
+                .where(Season.org_id == selected_org.id)
+                .order_by(Season.label.desc())
+            ).all()
+        )
+        logs = list(
+            session.scalars(
+                select(AuditLog)
+                .where(AuditLog.org_id == selected_org.id)
+                .order_by(AuditLog.id.desc())
+                .limit(35)
+            ).all()
+        )
+
+    existing_labels = {s.label.strip() for s in org_seasons}
+
+    if org_seasons:
+        season_rows = []
+        for s in org_seasons:
+            s_start = getattr(s, "start_date", None)
+            s_end = getattr(s, "end_date", None)
+            season_rows.append(
+                {
+                    "ID": s.id,
+                    "Season": s.label,
+                    "Start Date": s_start.isoformat() if s_start else "—",
+                    "End Date": s_end.isoformat() if s_end else "—",
+                }
+            )
+        st.dataframe(season_rows, width="stretch", hide_index=True)
+    else:
+        st.info("No seasons configured for this organization yet.")
+
+    batch_col, single_col = st.columns([1.15, 1.85])
+
+    with batch_col:
+        st.markdown("#### Quick-Fill Multi-Year Seasons")
+        st.caption(
+            "One-click setup for **2025-26** through **2031-32** (MIAA winter window: late Nov – Mar 1). "
+            "Existing seasons are skipped automatically."
+        )
+        preset_years = list(range(2025, 2032))
+        missing_presets = [
+            f"{yr}-{str(yr + 1)[-2:]}"
+            for yr in preset_years
+            if f"{yr}-{str(yr + 1)[-2:]}" not in existing_labels
+        ]
+        if st.button(
+            f"Create Missing Seasons ({len(missing_presets)} available)",
+            type="primary",
+            disabled=(len(missing_presets) == 0),
+            key="batch_create_seasons_btn",
+        ):
+            created_labels: list[str] = []
+            for yr in preset_years:
+                lbl = f"{yr}-{str(yr + 1)[-2:]}"
+                if lbl in existing_labels:
+                    continue
+                _create_season_record(
+                    repo,
+                    org_id=selected_org.id,
+                    actor_user_id=active_user.id if active_user else None,
+                    label=lbl,
+                    start_date=date(yr, 11, 24),
+                    end_date=date(yr + 1, 3, 1),
+                )
+                created_labels.append(lbl)
+            st.success(f"Added {len(created_labels)} season(s): {', '.join(created_labels)}.")
+            st.rerun()
+
+    with single_col:
+        st.markdown("#### Add Individual Season")
+        with st.form("admin_create_single_season_form"):
+            sc1, sc2, sc3 = st.columns([1.2, 1.0, 1.0])
+            new_label = sc1.text_input("Season Label", placeholder="e.g., 2027-28")
+            new_start = sc2.date_input("Start Date", value=date(2027, 11, 29))
+            new_end = sc3.date_input("End Date", value=date(2028, 3, 1))
+            if st.form_submit_button("Add Season"):
+                if not new_label.strip():
+                    st.error("Season label is required (for example, `2027-28`).")
+                elif new_label.strip() in existing_labels:
+                    st.warning(f"Season `{new_label.strip()}` already exists.")
+                elif new_end < new_start:
+                    st.error("End Date must be on or after Start Date.")
+                else:
+                    created = _create_season_record(
+                        repo,
+                        org_id=selected_org.id,
+                        actor_user_id=active_user.id if active_user else None,
+                        label=new_label.strip(),
+                        start_date=new_start,
+                        end_date=new_end,
+                    )
+                    st.session_state["selected_season_id"] = created.id
+                    st.success(f"Created season **{created.label}**.")
+                    st.rerun()
+
+    st.divider()
     rows = [
         {
             "id": log.id,
@@ -319,7 +481,11 @@ def main() -> None:
             selected_team = team_choice
 
     org_seasons = [s for s in seasons if selected_org is None or s.org_id == selected_org.id] or seasons
-    selected_season = next((s for s in org_seasons if s.id == st.session_state.get("selected_season_id")), org_seasons[0] if org_seasons else None)
+    default_season_obj = next((s for s in org_seasons if s.label == "2026-27"), org_seasons[0] if org_seasons else None)
+    selected_season = next(
+        (s for s in org_seasons if s.id == st.session_state.get("selected_season_id")),
+        default_season_obj,
+    )
     with c_season:
         if org_seasons:
             season_choice = st.selectbox(
@@ -472,7 +638,7 @@ def main() -> None:
             selected_season=selected_season,
         )
     elif current_center == "Administration Center":
-        render_admin_center(repo, selected_org)
+        render_admin_center(repo, selected_org, active_user)
 
 
 if __name__ == "__main__":
