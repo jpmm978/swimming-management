@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import html
+import re
 
 import pandas as pd
 from sqlalchemy import select
@@ -31,6 +32,46 @@ from db.schema import (
     User,
     VerifiedTeamRecord,
 )
+
+# 2026-27 MIAA Winter Qualifying Standards (North, South, C.West, Div I, Div II)
+# Values keyed by MIAA event_number: (north, south, c_west, div_1, div_2)
+MIAA_2026_27_BOYS_CUTS: dict[int, tuple[str, str, str, str, str]] = {
+    1: ("1:52.61", "1:52.99", "1:59.59", "1:47.47", "1:49.80"),   # 200 Medley Relay
+    3: ("1:57.99", "1:59.52", "2:05.99", "1:54.61", "1:56.97"),   # 200 Freestyle
+    5: ("2:13.43", "2:15.12", "2:22.18", "2:08.94", "2:13.10"),   # 200 IM
+    7: ("24.23", "24.28", "25.23", "23.26", "23.72"),         # 50 Freestyle
+    9: ("178x2", "170x2", "150x2", "193x2", "185x2"),          # 1m Diving
+    11: ("59.10", "59.62", "1:04.01", "57.01", "58.45"),       # 100 Butterfly
+    13: ("52.91", "53.69", "55.53", "51.34", "52.31"),         # 100 Freestyle
+    15: ("5:24.50", "5:29.94", "5:49.82", "5:15.16", "5:24.31"), # 500 Freestyle
+    17: ("1:40.52", "1:40.74", "1:45.93", "1:36.50", "1:38.03"), # 200 Freestyle Relay
+    19: ("1:01.07", "1:02.69", "1:06.68", "58.61", "59.96"),    # 100 Backstroke
+    21: ("1:08.03", "1:09.07", "1:11.58", "1:04.67", "1:07.34"), # 100 Breaststroke
+    23: ("3:42.83", "3:42.83", "4:06.35", "3:34.66", "3:41.55"), # 400 Freestyle Relay
+}
+
+MIAA_2026_27_GIRLS_CUTS: dict[int, tuple[str, str, str, str, str]] = {
+    2: ("2:15.35", "2:06.73", "2:12.64", "2:06.26", "2:04.90"),   # 200 Medley Relay
+    4: ("2:11.48", "2:14.16", "2:16.88", "2:10.19", "2:10.01"),   # 200 Freestyle
+    6: ("2:30.93", "2:30.13", "2:35.84", "2:28.29", "2:27.62"),   # 200 IM
+    8: ("26.98", "27.14", "27.61", "26.88", "26.88"),         # 50 Freestyle
+    10: ("180x2", "175x2", "150x2", "185x2", "185x2"),         # 1m Diving
+    12: ("1:07.75", "1:07.12", "1:09.93", "1:06.91", "1:06.82"), # 100 Butterfly
+    14: ("59.85", "1:00.26", "1:01.76", "59.39", "59.75"),     # 100 Freestyle
+    16: ("6:04.71", "6:00.43", "6:08.84", "5:47.54", "5:49.27"), # 500 Freestyle
+    18: ("1:58.71", "1:53.83", "1:56.72", "1:51.83", "1:52.23"), # 200 Freestyle Relay
+    20: ("1:09.01", "1:09.56", "1:11.26", "1:07.28", "1:07.88"), # 100 Backstroke
+    22: ("1:18.31", "1:19.77", "1:19.99", "1:17.62", "1:17.26"), # 100 Breaststroke
+    24: ("4:26.48", "4:13.24", "4:20.80", "4:06.60", "4:06.03"), # 400 Freestyle Relay
+}
+
+MATRIX_COL_DEFS: list[tuple[str, str, str]] = [
+    ("NORTH_SEC", "MIAA North Sectional", "North Sectional"),
+    ("SOUTH_SEC", "MIAA South Sectional", "South Sectional"),
+    ("CW_SEC", "MIAA Central/West Sectional", "Central/West"),
+    ("STATE_D1", "MIAA State Div 1", "State Div 1"),
+    ("STATE_D2", "MIAA State Div 2", "State Div 2"),
+]
 
 
 @dataclass
@@ -133,11 +174,110 @@ def _format_signed_delta_ms(delta_ms: int) -> str:
     sign = "-" if delta_ms < 0 else "+"
     return f"{sign}{format_time_ms(abs(delta_ms))}"
 
+
+def _parse_diving_cutoff(raw_val: str) -> Decimal | None:
+    cleaned = re.split(r"[x×*]", raw_val.strip(), maxsplit=1)[0].strip()
+    if not cleaned:
+        return None
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+
+def _ensure_2026_27_standards(
+    repo: SwimRepository,
+    *,
+    season_label: str,
+    course: str,
+) -> QualifyingStandardSet | None:
+    """Seeds the 2026-27 MIAA Winter Qualifying Standards if none exist for 2026-27."""
+    if season_label.strip() != "2026-27":
+        return None
+
+    with repo.session() as session:
+        existing_set = session.scalar(
+            select(QualifyingStandardSet).where(
+                QualifyingStandardSet.governing_body == "MIAA",
+                QualifyingStandardSet.season_label == "2026-27",
+            )
+        )
+        if existing_set is not None:
+            has_items = session.scalar(
+                select(QualifyingStandard.id).where(QualifyingStandard.standard_set_id == existing_set.id).limit(1)
+            )
+            if has_items is not None:
+                return existing_set
+            qset = existing_set
+        else:
+            qset = QualifyingStandardSet(
+                governing_body="MIAA",
+                season_label="2026-27",
+                name="MIAA 2026-27 Winter Qualifying Standards",
+                course=CourseType(course),
+                is_verified=True,
+            )
+            session.add(qset)
+            session.flush()
+
+        ev_by_num = {ev.event_number: ev for ev in MIAA_STANDARD_EVENTS}
+        for gender_cuts in (MIAA_2026_27_BOYS_CUTS, MIAA_2026_27_GIRLS_CUTS):
+            for ev_num, vals_tuple in gender_cuts.items():
+                ev_spec = ev_by_num.get(ev_num)
+                if ev_spec is None:
+                    continue
+                for idx, (lvl_code, lvl_label, _) in enumerate(MATRIX_COL_DEFS):
+                    raw_cell = vals_tuple[idx].strip()
+                    if not raw_cell:
+                        continue
+                    if ev_spec.is_diving:
+                        d_pts = _parse_diving_cutoff(raw_cell)
+                        t_ms = None
+                        if d_pts is None:
+                            continue
+                    else:
+                        t_ms = parse_time_to_ms(raw_cell)
+                        d_pts = None
+                        if t_ms is None or t_ms <= 0:
+                            continue
+
+                    existing_row = session.scalar(
+                        select(QualifyingStandard).where(
+                            QualifyingStandard.standard_set_id == qset.id,
+                            QualifyingStandard.event_code == ev_spec.code,
+                            QualifyingStandard.level_code == lvl_code,
+                        )
+                    )
+                    if existing_row is None:
+                        session.add(
+                            QualifyingStandard(
+                                standard_set_id=qset.id,
+                                event_code=ev_spec.code,
+                                level_code=lvl_code,
+                                level_label=lvl_label,
+                                cutoff_time_ms=t_ms,
+                                cutoff_diving_score=d_pts,
+                            )
+                        )
+                    else:
+                        existing_row.level_label = lvl_label
+                        existing_row.cutoff_time_ms = t_ms
+                        existing_row.cutoff_diving_score = d_pts
+
+        session.commit()
+        session.refresh(qset)
+        return qset
+
+
 def _load_team_marks(repo: SwimRepository, team_id: int) -> list[VerifiedSwimMark]:
     marks, _ = _load_team_performances(repo, team_id)
     return marks
 
-def _load_team_performances(repo: SwimRepository, team_id: int) -> tuple[list[VerifiedSwimMark], list[DetailedSwimPerformance]]:
+
+def _load_team_performances(
+    repo: SwimRepository,
+    team_id: int,
+) -> tuple[list[VerifiedSwimMark], list[DetailedSwimPerformance]]:
     with repo.session() as session:
         stmt = (
             select(OfficialResult, Entry, Meet, Athlete)
@@ -191,7 +331,6 @@ def _load_team_performances(repo: SwimRepository, team_id: int) -> tuple[list[Ve
             )
         )
 
-        # Include valid scoring/exhibition marks (non-DQ/SCR) in bests computation
         if res.state in (ResultState.OFFICIAL, ResultState.PRELIMINARY, ResultState.EXHIBITION):
             mapped_state = (
                 ResultState.PRELIMINARY.value
@@ -312,7 +451,11 @@ def render_performance_center_view(
                     1
                     for s in summaries
                     if (s.improvement_ms is not None and s.improvement_ms > 0)
-                    or (s.season_best_diving is not None and s.lifetime_best_diving is not None and s.season_best_diving >= s.lifetime_best_diving)
+                    or (
+                        s.season_best_diving is not None
+                        and s.lifetime_best_diving is not None
+                        and s.season_best_diving >= s.lifetime_best_diving
+                    )
                 )
 
                 km1, km2, km3, km4 = st.columns(4)
@@ -388,7 +531,6 @@ def render_performance_center_view(
                 _format_signed_delta_ms(biggest_drop) if biggest_drop < 0 else "0.00",
             )
 
-            # Progression Chart by Event
             ev_order = {ev.code: ev.event_number for ev in MIAA_STANDARD_EVENTS}
             swimmer_event_codes = sorted(
                 {d.event_code for d in ath_swims if d.event_code in EVENT_BY_CODE},
@@ -463,7 +605,9 @@ def render_performance_center_view(
                         if k not in primary_by_meet:
                             primary_by_meet[k] = val
                         else:
-                            primary_by_meet[k] = max(primary_by_meet[k], val) if ev_spec.is_diving else min(primary_by_meet[k], val)
+                            primary_by_meet[k] = (
+                                max(primary_by_meet[k], val) if ev_spec.is_diving else min(primary_by_meet[k], val)
+                            )
 
                     chart_dict: dict[str, list[float | None]] = {
                         ath_name: [primary_by_meet.get((m_date, m_id)) for m_date, m_id, _ in all_meet_keys]
@@ -482,7 +626,9 @@ def render_performance_center_view(
                             if k not in cmp_by_meet:
                                 cmp_by_meet[k] = val
                             else:
-                                cmp_by_meet[k] = max(cmp_by_meet[k], val) if ev_spec.is_diving else min(cmp_by_meet[k], val)
+                                cmp_by_meet[k] = (
+                                    max(cmp_by_meet[k], val) if ev_spec.is_diving else min(cmp_by_meet[k], val)
+                                )
                         chart_dict[cmp_name] = [
                             cmp_by_meet.get((m_date, m_id)) for m_date, m_id, _ in all_meet_keys
                         ]
@@ -494,7 +640,6 @@ def render_performance_center_view(
                 else:
                     st.info("No valid marks recorded for this event in the selected scope.")
 
-            # Event Bests Summary for Selected Swimmer
             if ath_summaries:
                 st.subheader("Personal & Season Bests by Event")
                 best_rows: list[list[str]] = []
@@ -533,7 +678,6 @@ def render_performance_center_view(
                     html_cols={0, 1, 2, 3, 4},
                 )
 
-            # Full Chronological Meet-by-Meet Log with Seed vs Actual Deltas
             st.subheader("Meet-by-Meet Performance Log (Seed vs. Actual)")
             log_rows: list[list[str]] = []
             running_best_by_ev: dict[str, int] = {}
@@ -619,6 +763,12 @@ def render_performance_center_view(
                 st.info("No swims recorded for this swimmer yet.")
 
     with tab_qual:
+        seeded_default_set = _ensure_2026_27_standards(
+            repo,
+            season_label=selected_season.label,
+            course=course,
+        )
+
         with repo.session() as session:
             std_sets = list(
                 session.scalars(
@@ -628,15 +778,26 @@ def render_performance_center_view(
                 ).all()
             )
             cutoffs = []
+            chosen_set: QualifyingStandardSet | None = None
             if std_sets:
+                default_set_idx = 0
+                if seeded_default_set is not None:
+                    for idx_s, s_obj in enumerate(std_sets):
+                        if s_obj.id == seeded_default_set.id:
+                            default_set_idx = idx_s
+                            break
                 chosen_set = st.selectbox(
                     "Qualifying Standard Set",
                     options=std_sets,
+                    index=default_set_idx,
                     format_func=lambda s: f"{s.governing_body} — {s.name} ({s.season_label})",
+                    key=f"qual_set_sel_{selected_team.id}_{selected_season.id}",
                 )
-                std_rows = session.scalars(
-                    select(QualifyingStandard).where(QualifyingStandard.standard_set_id == chosen_set.id)
-                ).all()
+                std_rows = list(
+                    session.scalars(
+                        select(QualifyingStandard).where(QualifyingStandard.standard_set_id == chosen_set.id)
+                    ).all()
+                )
                 cutoffs = [
                     {
                         "event_code": r.event_code,
@@ -649,16 +810,16 @@ def render_performance_center_view(
             else:
                 st.info(
                     f"No qualifying standard table loaded for `{selected_season.label}` yet. "
-                    "Add verified MIAA Central/West or Division 1 cutoffs below."
+                    "Use the Girls and Boys tables below to enter cutoffs."
                 )
 
         if cutoffs and summaries:
             evals = evaluate_qualifying_standards(summaries, cutoffs)
-            # Only surface qualifying status when cut standard is met; hide label when above cut
             qual_table_rows: list[list[str]] = []
             for e in evals:
                 made_cut = "QUAL" in (e.status or "").upper() or "MADE" in (e.status or "").upper()
-                status_cell = _status_pill(e.status, "qual") if made_cut else ""
+                if not made_cut:
+                    continue
                 qual_table_rows.append(
                     [
                         html.escape(e.athlete_name),
@@ -666,87 +827,211 @@ def render_performance_center_view(
                         html.escape(e.standard_label),
                         html.escape(e.best_display),
                         html.escape(e.cutoff_display),
-                        status_cell,
+                        _status_pill(e.status, "qual"),
                         html.escape(e.delta_display),
                     ]
                 )
-            _render_striped_table(
-                ["Athlete", "Event", "Standard", "Season Best", "Cutoff", "Qualifying", "Delta"],
-                qual_table_rows,
-                right_align_cols={3, 4, 6},
-                center_align_cols={5},
-                bold_cols={0, 3},
-                html_cols={0, 1, 2, 3, 4, 5, 6},
-            )
+            if qual_table_rows:
+                st.markdown("#### Swimmers Who Made Qualifying Cuts")
+                _render_striped_table(
+                    ["Athlete", "Event", "Standard", "Best Mark", "Cutoff", "Qualifying", "Delta"],
+                    qual_table_rows,
+                    right_align_cols={3, 4, 6},
+                    center_align_cols={5},
+                    bold_cols={0, 3},
+                    html_cols={0, 1, 2, 3, 4, 5, 6},
+                )
 
-        if active_user:
-            with st.expander("Add / Update Qualifying Cutoff Standard", expanded=False):
-                with st.form("add_qual_cutoff_form"):
-                    c1, c2, c3 = st.columns(3)
-                    set_name = c1.text_input("Standard Set", value="MIAA Central/West & Div 1")
-                    level_code = c2.selectbox("Level", options=["SECTIONAL", "STATE_D1"])
-                    ev_spec = c3.selectbox(
-                        "Event",
-                        options=[e for e in MIAA_STANDARD_EVENTS if not e.is_relay],
-                        format_func=lambda e: e.name,
+        existing_by_key: dict[tuple[str, str], QualifyingStandard] = {}
+        if chosen_set is not None:
+            with repo.session() as session:
+                for sr_obj in session.scalars(
+                    select(QualifyingStandard).where(QualifyingStandard.standard_set_id == chosen_set.id)
+                ).all():
+                    existing_by_key[(sr_obj.event_code, sr_obj.level_code)] = sr_obj
+
+        def _fmt_std_val(
+            std_obj: QualifyingStandard | None,
+            is_diving: bool,
+            preset_val: str = "",
+        ) -> str:
+            if std_obj is not None:
+                if is_diving and std_obj.cutoff_diving_score is not None:
+                    return f"{Decimal(str(std_obj.cutoff_diving_score)):.2f}"
+                if not is_diving and std_obj.cutoff_time_ms:
+                    return format_time_ms(std_obj.cutoff_time_ms)
+            return preset_val
+
+        def _build_gender_df(
+            gender_code: str,
+            preset_map: dict[int, tuple[str, str, str, str, str]],
+        ) -> pd.DataFrame:
+            ev_list = [e for e in MIAA_STANDARD_EVENTS if e.gender == gender_code]
+            table_data: list[dict[str, str]] = []
+            for ev in ev_list:
+                ev_presets = preset_map.get(ev.event_number, ("", "", "", "", ""))
+                row_dict: dict[str, str] = {
+                    "event_code": ev.code,
+                    "Event": f"#{ev.event_number} · {ev.name}",
+                }
+                for col_idx, (lvl_code, _, col_title) in enumerate(MATRIX_COL_DEFS):
+                    fallback_str = ev_presets[col_idx] if col_idx < len(ev_presets) else ""
+                    row_dict[col_title] = _fmt_std_val(
+                        existing_by_key.get((ev.code, lvl_code)),
+                        ev.is_diving,
+                        preset_val=fallback_str,
                     )
-                    cutoff_str = st.text_input("Cutoff Time (e.g. 23.80) or Diving Score (e.g. 210.00)")
-                    if st.form_submit_button("Save Standard") and cutoff_str.strip():
-                        with repo.session() as session:
-                            repo.require_roles(
-                                session,
-                                active_user.id,
-                                COACH_ROLES,
-                                org_id=selected_org.id,
-                                team_id=selected_team.id,
-                                action_label="configure qualifying standards",
-                            )
-                            qset = session.scalar(
-                                select(QualifyingStandardSet).where(
-                                    QualifyingStandardSet.governing_body == "MIAA",
-                                    QualifyingStandardSet.season_label == selected_season.label,
-                                    QualifyingStandardSet.name == set_name.strip(),
-                                )
-                            )
-                            if qset is None:
-                                qset = QualifyingStandardSet(
-                                    governing_body="MIAA",
-                                    season_label=selected_season.label,
-                                    name=set_name.strip(),
-                                    course=CourseType(course),
-                                    is_verified=True,
-                                )
-                                session.add(qset)
-                                session.flush()
+                table_data.append(row_dict)
+            return pd.DataFrame(table_data)
 
-                            existing_std = session.scalar(
-                                select(QualifyingStandard).where(
-                                    QualifyingStandard.standard_set_id == qset.id,
-                                    QualifyingStandard.event_code == ev_spec.code,
-                                    QualifyingStandard.level_code == level_code,
-                                )
-                            )
-                            label = "MIAA Sectional" if level_code == "SECTIONAL" else "MIAA Div 1 State"
-                            t_ms = None if ev_spec.is_diving else parse_time_to_ms(cutoff_str)
-                            d_pts = Decimal(cutoff_str) if ev_spec.is_diving else None
+        boys_presets = MIAA_2026_27_BOYS_CUTS if selected_season.label.strip() == "2026-27" else {}
+        girls_presets = MIAA_2026_27_GIRLS_CUTS if selected_season.label.strip() == "2026-27" else {}
 
-                            if existing_std is None:
-                                session.add(
-                                    QualifyingStandard(
-                                        standard_set_id=qset.id,
-                                        event_code=ev_spec.code,
-                                        level_code=level_code,
-                                        level_label=label,
-                                        cutoff_time_ms=t_ms,
-                                        cutoff_diving_score=d_pts,
+        st.markdown("#### Girls Qualifying Standards (North, South, Central/West, Div 1, Div 2)")
+        girls_df_source = _build_gender_df("G", girls_presets)
+        if active_user:
+            with st.form(key=f"girls_qual_matrix_form_{selected_team.id}_{selected_season.id}"):
+                edited_girls_df = st.data_editor(
+                    girls_df_source,
+                    hide_index=True,
+                    width="stretch",
+                    disabled=["event_code", "Event"],
+                    column_config={
+                        "event_code": st.column_config.TextColumn("Code", width="small"),
+                        "Event": st.column_config.TextColumn("Event", width="medium"),
+                        "North Sectional": st.column_config.TextColumn("North Sectional"),
+                        "South Sectional": st.column_config.TextColumn("South Sectional"),
+                        "Central/West": st.column_config.TextColumn("Central/West"),
+                        "State Div 1": st.column_config.TextColumn("State Div 1"),
+                        "State Div 2": st.column_config.TextColumn("State Div 2"),
+                    },
+                    key=f"girls_qual_editor_{selected_team.id}_{selected_season.id}_{course}",
+                )
+                save_girls_matrix = st.form_submit_button("Save Girls Standards Table", type="primary")
+        else:
+            st.dataframe(girls_df_source, width="stretch", hide_index=True)
+            edited_girls_df = None
+            save_girls_matrix = False
+
+        st.markdown("#### Boys Qualifying Standards (North, South, Central/West, Div 1, Div 2)")
+        boys_df_source = _build_gender_df("B", boys_presets)
+        if active_user:
+            with st.form(key=f"boys_qual_matrix_form_{selected_team.id}_{selected_season.id}"):
+                edited_boys_df = st.data_editor(
+                    boys_df_source,
+                    hide_index=True,
+                    width="stretch",
+                    disabled=["event_code", "Event"],
+                    column_config={
+                        "event_code": st.column_config.TextColumn("Code", width="small"),
+                        "Event": st.column_config.TextColumn("Event", width="medium"),
+                        "North Sectional": st.column_config.TextColumn("North Sectional"),
+                        "South Sectional": st.column_config.TextColumn("South Sectional"),
+                        "Central/West": st.column_config.TextColumn("Central/West"),
+                        "State Div 1": st.column_config.TextColumn("State Div 1"),
+                        "State Div 2": st.column_config.TextColumn("State Div 2"),
+                    },
+                    key=f"boys_qual_editor_{selected_team.id}_{selected_season.id}_{course}",
+                )
+                save_boys_matrix = st.form_submit_button("Save Boys Standards Table", type="primary")
+        else:
+            st.dataframe(boys_df_source, width="stretch", hide_index=True)
+            edited_boys_df = None
+            save_boys_matrix = False
+
+        if active_user and (save_girls_matrix or save_boys_matrix):
+            target_df = edited_girls_df if save_girls_matrix else edited_boys_df
+            saved_count = 0
+            try:
+                with repo.session() as session:
+                    repo.require_roles(
+                        session,
+                        active_user.id,
+                        COACH_ROLES,
+                        org_id=selected_org.id,
+                        team_id=selected_team.id,
+                        action_label="configure qualifying standards",
+                    )
+                    default_set_title = f"MIAA {selected_season.label} Winter Qualifying Standards"
+                    qset = chosen_set
+                    if qset is None:
+                        qset = session.scalar(
+                            select(QualifyingStandardSet).where(
+                                QualifyingStandardSet.governing_body == "MIAA",
+                                QualifyingStandardSet.season_label == selected_season.label,
+                                QualifyingStandardSet.name == default_set_title,
+                            )
+                        )
+                    else:
+                        qset = session.get(QualifyingStandardSet, qset.id)
+
+                    if qset is None:
+                        qset = QualifyingStandardSet(
+                            governing_body="MIAA",
+                            season_label=selected_season.label,
+                            name=default_set_title,
+                            course=CourseType(course),
+                            is_verified=True,
+                        )
+                        session.add(qset)
+                        session.flush()
+
+                    if target_df is not None:
+                        for _, row in target_df.iterrows():
+                            ev_cd = str(row["event_code"]).strip()
+                            ev_sp = EVENT_BY_CODE.get(ev_cd)
+                            if not ev_sp:
+                                continue
+
+                            for lvl_code, lvl_label, col_title in MATRIX_COL_DEFS:
+                                raw_val = str(row.get(col_title) or "").strip()
+                                existing_std = session.scalar(
+                                    select(QualifyingStandard).where(
+                                        QualifyingStandard.standard_set_id == qset.id,
+                                        QualifyingStandard.event_code == ev_cd,
+                                        QualifyingStandard.level_code == lvl_code,
                                     )
                                 )
-                            else:
-                                existing_std.cutoff_time_ms = t_ms
-                                existing_std.cutoff_diving_score = d_pts
-                            session.commit()
-                        st.success("Qualifying standard saved.")
-                        st.rerun()
+                                if not raw_val:
+                                    if existing_std is not None:
+                                        session.delete(existing_std)
+                                    continue
+
+                                if ev_sp.is_diving:
+                                    d_pts = _parse_diving_cutoff(raw_val)
+                                    t_ms = None
+                                    if d_pts is None:
+                                        st.error(f"Invalid diving cutoff '{raw_val}' in {ev_sp.name} ({col_title}).")
+                                        st.stop()
+                                else:
+                                    t_ms = parse_time_to_ms(raw_val)
+                                    if t_ms is None or t_ms <= 0:
+                                        st.error(f"Invalid time '{raw_val}' in {ev_sp.name} ({col_title}).")
+                                        st.stop()
+                                    d_pts = None
+
+                                if existing_std is None:
+                                    session.add(
+                                        QualifyingStandard(
+                                            standard_set_id=qset.id,
+                                            event_code=ev_cd,
+                                            level_code=lvl_code,
+                                            level_label=lvl_label,
+                                            cutoff_time_ms=t_ms,
+                                            cutoff_diving_score=d_pts,
+                                        )
+                                    )
+                                else:
+                                    existing_std.level_label = lvl_label
+                                    existing_std.cutoff_time_ms = t_ms
+                                    existing_std.cutoff_diving_score = d_pts
+                                saved_count += 1
+
+                    session.commit()
+                st.success(f"Saved {saved_count} qualifying standard cell(s).")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not save qualifying standards: {exc}")
 
     with tab_depth:
         ev_choice = st.selectbox(
