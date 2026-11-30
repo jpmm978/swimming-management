@@ -49,8 +49,9 @@ def _fetch_live_context(repo: SwimRepository, meet: Meet) -> dict:
         show_prelim = pub.show_preliminary_results if pub else True
         visibility = pub.name_visibility if pub else NameVisibilityMode.FULL_NAME
 
-        teams = list(session.scalars(select(Team).where(Team.is_active.is_(True)).order_by(Team.code)).all())
+        teams = list(session.scalars(select(Team).where(Team.is_active.is_(True)).order_by(Team.name)).all())
         team_map = {t.id: t for t in teams}
+        team_name_by_code = {t.code: t.name for t in teams}
 
         entries = list(
             session.scalars(select(Entry).where(Entry.meet_id == meet.id).order_by(Entry.id)).all()
@@ -168,6 +169,7 @@ def _fetch_live_context(repo: SwimRepository, meet: Meet) -> dict:
         "show_prelim": show_prelim,
         "teams": teams,
         "team_map": team_map,
+        "team_name_by_code": team_name_by_code,
         "athletes": athletes,
         "athlete_map": athlete_map,
         "entries": entries,
@@ -193,7 +195,11 @@ def render_live_center_view(
     snapshot = ctx["snapshot"]
     visibility: NameVisibilityMode = ctx["visibility"]
     show_prelim: bool = ctx["show_prelim"]
+    team_name_by_code: dict[str, str] = ctx["team_name_by_code"]
     can_manage_pub = bool(active_roles & (MEET_OP_ROLES | OFFICIAL_ROLES))
+
+    def _full_team_label(code: str) -> str:
+        return team_name_by_code.get(code, code)
 
     if not snapshot.is_public and not can_manage_pub:
         st.warning("This meet is currently restricted to authorized team and meet personnel.")
@@ -224,14 +230,14 @@ def render_live_center_view(
             st.subheader("Boys Team Score")
             if snapshot.boys_team_scores:
                 for code, pts in sorted(snapshot.boys_team_scores.items(), key=lambda x: x[1], reverse=True):
-                    st.metric(code, f"{pts:.1f}")
+                    st.metric(_full_team_label(code), f"{pts:.1f}")
             else:
                 st.write("Awaiting scored boys events.")
         with c2:
             st.subheader("Girls Team Score")
             if snapshot.girls_team_scores:
                 for code, pts in sorted(snapshot.girls_team_scores.items(), key=lambda x: x[1], reverse=True):
-                    st.metric(code, f"{pts:.1f}")
+                    st.metric(_full_team_label(code), f"{pts:.1f}")
             else:
                 st.write("Awaiting scored girls events.")
 
@@ -243,7 +249,7 @@ def render_live_center_view(
                     {
                         "Event": f"#{r.event_number} {r.event_name}",
                         "Place": r.place_display,
-                        "Team": r.team_code,
+                        "Team": _full_team_label(r.team_code),
                         "Competitor": r.competitor_display,
                         "Mark": r.mark_display,
                         "Points": r.points_display,
@@ -269,20 +275,17 @@ def render_live_center_view(
         )
 
         s1, s2 = st.columns(2)
-        s1.metric(
-            "Boys Leader",
-            max(snapshot.boys_team_scores.items(), key=lambda x: x[1])[0]
-            if snapshot.boys_team_scores
-            else "—",
-            f"{max(snapshot.boys_team_scores.values()):.1f} pts" if snapshot.boys_team_scores else "0.0 pts",
-        )
-        s2.metric(
-            "Girls Leader",
-            max(snapshot.girls_team_scores.items(), key=lambda x: x[1])[0]
-            if snapshot.girls_team_scores
-            else "—",
-            f"{max(snapshot.girls_team_scores.values()):.1f} pts" if snapshot.girls_team_scores else "0.0 pts",
-        )
+        if snapshot.boys_team_scores:
+            boys_leader_code, boys_leader_pts = max(snapshot.boys_team_scores.items(), key=lambda x: x[1])
+            s1.metric("Boys Leader", _full_team_label(boys_leader_code), f"{boys_leader_pts:.1f} pts")
+        else:
+            s1.metric("Boys Leader", "—", "0.0 pts")
+
+        if snapshot.girls_team_scores:
+            girls_leader_code, girls_leader_pts = max(snapshot.girls_team_scores.items(), key=lambda x: x[1])
+            s2.metric("Girls Leader", _full_team_label(girls_leader_code), f"{girls_leader_pts:.1f} pts")
+        else:
+            s2.metric("Girls Leader", "—", "0.0 pts")
 
         teams: list[Team] = ctx["teams"]
         team_map: dict[int, Team] = ctx["team_map"]
@@ -303,7 +306,7 @@ def render_live_center_view(
                     if mid not in team_by_athlete:
                         team_by_athlete[mid] = team_map[e.team_id]
 
-        sel_c1, sel_c2 = st.columns([1.2, 2.8])
+        sel_c1, sel_c2 = st.columns([1.4, 2.6])
         participating_team_ids = {e.team_id for e in entries}
         filter_teams = [t for t in teams if t.id in participating_team_ids] or teams
         team_opts: list[Team | None] = [None] + filter_teams
@@ -311,7 +314,7 @@ def render_live_center_view(
         chosen_team = sel_c1.selectbox(
             "Team",
             options=team_opts,
-            format_func=lambda t: "All Teams" if t is None else f"{t.code} — {t.name}",
+            format_func=lambda t: "All Teams" if t is None else t.name,
             key=f"live_spectator_team_{selected_meet.id}",
         )
 
@@ -334,7 +337,7 @@ def render_live_center_view(
             default=valid_followed,
             format_func=lambda aid: (
                 f"{_format_public_athlete_name(athlete_map.get(aid), visibility)} "
-                f"({team_by_athlete[aid].code if aid in team_by_athlete else '—'})"
+                f"({team_by_athlete[aid].name if aid in team_by_athlete else '—'})"
             ),
             placeholder="Select one or more swimmers to track their schedule & results...",
             key=f"live_swimmer_multiselect_{selected_meet.id}",
@@ -354,7 +357,7 @@ def render_live_center_view(
             spec = EVENT_BY_CODE.get(e.event_code)
             ev_label = f"#{spec.event_number} {spec.name}" if spec else e.event_code
             tm = team_map.get(e.team_id)
-            tm_code = tm.code if tm else "—"
+            tm_name = tm.name if tm else "—"
 
             h_num = getattr(e, "heat_number", None) or 1
             l_num = getattr(e, "lane_number", None)
@@ -368,7 +371,7 @@ def render_live_center_view(
                 squad = meta.get("squad", "A")
                 m_ids = meta.get("member_ids", [])
                 leg_num = (m_ids.index(target_aid) + 1) if target_aid in m_ids else None
-                role_txt = f"{tm_code} Relay {squad}" + (f" (Leg {leg_num})" if leg_num else "")
+                role_txt = f"{tm_name} Relay {squad}" + (f" (Leg {leg_num})" if leg_num else "")
 
             seed_txt = "—" if (spec and spec.is_diving) else format_time_ms(e.seed_time_ms)
             res = results_by_entry.get(e.id)
@@ -438,7 +441,7 @@ def render_live_center_view(
                         continue
                     disp_name = _format_public_athlete_name(ath, visibility)
                     tm = team_by_athlete.get(aid)
-                    tm_badge = f"{tm.code} · {tm.name}" if tm else "Team"
+                    tm_badge = tm.name if tm else "Team"
 
                     sw_entries = []
                     for e in entries:
@@ -484,7 +487,7 @@ def render_live_center_view(
                             {
                                 "Event": f"#{r.event_number} {r.event_name}",
                                 "Place": r.place_display,
-                                "Team": r.team_code,
+                                "Team": _full_team_label(r.team_code),
                                 "Competitor": r.competitor_display,
                                 "Result": r.mark_display,
                                 "Pts": r.points_display,
@@ -520,13 +523,13 @@ def render_live_center_view(
                     ev_display_rows = []
                     for e in ev_entries:
                         tm = team_map.get(e.team_id)
-                        tm_code = tm.code if tm else "—"
+                        tm_name = tm.name if tm else "—"
                         h_num = getattr(e, "heat_number", None) or 1
                         l_num = getattr(e, "lane_number", None) or "—"
                         if e.is_relay:
                             meta = relay_meta_by_entry.get(e.id, {})
                             squad = meta.get("squad", "A")
-                            comp_label = f"{tm_code} Relay {squad}"
+                            comp_label = f"{tm_name} Relay {squad}"
                         else:
                             comp_label = _format_public_athlete_name(
                                 athlete_map.get(e.athlete_id) if e.athlete_id else None,
@@ -558,7 +561,7 @@ def render_live_center_view(
                             {
                                 "Heat": f"H{h_num}",
                                 "Lane": l_num,
-                                "Team": tm_code,
+                                "Team": tm_name,
                                 "Swimmer / Relay": comp_label,
                                 "Seed": "—" if (target_spec and target_spec.is_diving) else format_time_ms(e.seed_time_ms),
                                 "Result": mark_txt,
