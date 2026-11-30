@@ -262,7 +262,7 @@ def render_meet_center_view(
     away_lanes_parity = "Even Lanes (2, 4, 6...)"
 
     if selected_meet and teams:
-        meet_team_ids_in_entries = []
+        meet_team_ids_in_entries: list[int] = []
         for e in db_entries:
             if e.team_id in team_map and e.team_id not in meet_team_ids_in_entries:
                 meet_team_ids_in_entries.append(e.team_id)
@@ -358,7 +358,6 @@ def render_meet_center_view(
                         st.session_state[f"meet_home_parity_{selected_meet.id}"] = chosen_home_parity
                         st.session_state[f"meet_away_parity_{selected_meet.id}"] = chosen_away_parity
 
-                        # Sync Tab 2 odd/even seeding dropdowns to match
                         if chosen_home_parity.startswith("Odd"):
                             st.session_state[f"odd_lanes_team_{selected_meet.id}"] = team_map[chosen_home_id]
                             st.session_state[f"even_lanes_team_{selected_meet.id}"] = team_map[chosen_away_id]
@@ -630,7 +629,6 @@ def render_meet_center_view(
             rows.sort(key=lambda item: (int(item["heat"]), int(item["lane"])))
             return rows
 
-        # Determine configured Odd/Even teams from Tab 1 Home/Away settings
         cfg_odd_team = (
             home_team_cfg
             if (home_team_cfg and home_lanes_parity.startswith("Odd"))
@@ -2183,47 +2181,6 @@ def render_meet_center_view(
 
         with tab_reports:
             all_scored: list[ScoredPerformance] = []
-            boys_totals: dict[str, Decimal] = {}
-            girls_totals: dict[str, Decimal] = {}
-
-            for c in candidates:
-                res = db_results.get(c.entry_id)
-                if not res:
-                    continue
-                spec = EVENT_BY_CODE.get(c.event_code)
-                d_meta = decision_meta_by_entry.get(c.entry_id, {})
-                sp = ScoredPerformance(
-                    entry_id=c.entry_id,
-                    team_id=c.team_id,
-                    team_code=c.team_code,
-                    event_code=c.event_code,
-                    athlete_name=c.athlete_name,
-                    status="DQ" if res.state == ResultState.DISQUALIFIED else "OK",
-                    is_exhibition=c.is_exhibition,
-                    final_time_ms=res.final_time_ms,
-                    diving_score=Decimal(str(res.diving_score)) if res.diving_score is not None else None,
-                    place=res.place,
-                    points=Decimal(str(res.points_awarded)),
-                    is_jd=bool(d_meta.get("is_jd", False)),
-                    decision_note=str(d_meta.get("decision_note", "")),
-                )
-                all_scored.append(sp)
-                if spec and spec.gender == "B":
-                    boys_totals[c.team_code] = boys_totals.get(c.team_code, Decimal("0")) + sp.points
-                elif spec and spec.gender == "G":
-                    girls_totals[c.team_code] = girls_totals.get(c.team_code, Decimal("0")) + sp.points
-
-            boys_rows = [r for r in all_scored if EVENT_BY_CODE.get(r.event_code) and EVENT_BY_CODE[r.event_code].gender == "B"]
-            girls_rows = [r for r in all_scored if EVENT_BY_CODE.get(r.event_code) and EVENT_BY_CODE[r.event_code].gender == "G"]
-
-            rep_seeding_mode = st.session_state.get(
-                f"seeding_mode_{selected_meet.id}", "Manual / Entry Heat & Lane"
-            )
-            rep_odd_team = st.session_state.get(f"odd_lanes_team_{selected_meet.id}", cfg_odd_team)
-            rep_even_team = st.session_state.get(f"even_lanes_team_{selected_meet.id}", cfg_even_team)
-            rep_odd_id = rep_odd_team.id if rep_odd_team is not None else None
-            rep_even_id = rep_even_team.id if rep_even_team is not None else None
-
             home_team_obj = home_team_cfg or selected_team or (teams[0] if teams else None)
             away_team_obj = away_team_cfg or next(
                 (t for t in teams if home_team_obj and t.id != home_team_obj.id), home_team_obj
@@ -2232,6 +2189,70 @@ def render_meet_center_view(
             home_name = home_team_obj.name if home_team_obj else "Home Team"
             away_code = away_team_obj.code if away_team_obj else "AWAY"
             away_name = away_team_obj.name if away_team_obj else "Visiting Team"
+
+            boys_totals: dict[str, Decimal] = {home_code: Decimal("0.00")}
+            girls_totals: dict[str, Decimal] = {home_code: Decimal("0.00")}
+            if away_code and away_code != home_code:
+                boys_totals[away_code] = Decimal("0.00")
+                girls_totals[away_code] = Decimal("0.00")
+
+            for c in candidates:
+                res = db_results.get(c.entry_id)
+                if not res:
+                    continue
+                spec = EVENT_BY_CODE.get(c.event_code)
+                d_meta = decision_meta_by_entry.get(c.entry_id, {})
+
+                if res.state == ResultState.DISQUALIFIED:
+                    st_str = "DQ"
+                elif res.state == ResultState.SCRATCH:
+                    st_str = "SCRATCH"
+                else:
+                    st_str = "OK"
+
+                is_exh_flag = bool(c.is_exhibition or res.state == ResultState.EXHIBITION)
+                pts_val = points_overrides.get(c.entry_id, Decimal(str(res.points_awarded or "0.00")))
+                place_val = place_overrides.get(c.entry_id, res.place)
+                is_jd_flag = bool(d_meta.get("is_jd", False) or (c.entry_id in jd_overrides))
+                note_val = decision_notes_overrides.get(c.entry_id, "").strip() or str(
+                    d_meta.get("decision_note", "")
+                )
+
+                sp = ScoredPerformance(
+                    entry_id=c.entry_id,
+                    team_id=c.team_id,
+                    team_code=c.team_code,
+                    event_code=c.event_code,
+                    athlete_name=c.athlete_name,
+                    status=st_str,
+                    is_exhibition=is_exh_flag,
+                    final_time_ms=res.final_time_ms,
+                    diving_score=Decimal(str(res.diving_score)) if res.diving_score is not None else None,
+                    place=place_val,
+                    points=pts_val,
+                    is_jd=is_jd_flag,
+                    decision_note=note_val,
+                )
+                all_scored.append(sp)
+                if spec and spec.gender == "B":
+                    boys_totals[c.team_code] = boys_totals.get(c.team_code, Decimal("0.00")) + sp.points
+                elif spec and spec.gender == "G":
+                    girls_totals[c.team_code] = girls_totals.get(c.team_code, Decimal("0.00")) + sp.points
+
+            boys_rows = [
+                r for r in all_scored if EVENT_BY_CODE.get(r.event_code) and EVENT_BY_CODE[r.event_code].gender == "B"
+            ]
+            girls_rows = [
+                r for r in all_scored if EVENT_BY_CODE.get(r.event_code) and EVENT_BY_CODE[r.event_code].gender == "G"
+            ]
+
+            rep_seeding_mode = st.session_state.get(
+                f"seeding_mode_{selected_meet.id}", "Manual / Entry Heat & Lane"
+            )
+            rep_odd_team = st.session_state.get(f"odd_lanes_team_{selected_meet.id}", cfg_odd_team)
+            rep_even_team = st.session_state.get(f"even_lanes_team_{selected_meet.id}", cfg_even_team)
+            rep_odd_id = rep_odd_team.id if rep_odd_team is not None else None
+            rep_even_id = rep_even_team.id if rep_even_team is not None else None
 
             db_entry_attrs = {
                 e.id: {
@@ -2306,6 +2327,7 @@ def render_meet_center_view(
                     lane_count=selected_meet.lane_count,
                     candidates=candidates,
                     scored_rows=boys_rows,
+                    home_lanes_parity=home_lanes_parity,
                     seeding_mode=rep_seeding_mode,
                     odd_team_id=rep_odd_id,
                     even_team_id=rep_even_id,
@@ -2328,6 +2350,7 @@ def render_meet_center_view(
                     lane_count=selected_meet.lane_count,
                     candidates=candidates,
                     scored_rows=girls_rows,
+                    home_lanes_parity=home_lanes_parity,
                     seeding_mode=rep_seeding_mode,
                     odd_team_id=rep_odd_id,
                     even_team_id=rep_even_id,
