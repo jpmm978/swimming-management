@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import date
+import hashlib
 import os
+import secrets
 from typing import Any
 
 from sqlalchemy import func, select
@@ -48,6 +50,18 @@ NAV_CENTERS: list[tuple[str, str]] = [
     ("League Center", "Multi-team schedules, standings & championships"),
     ("Administration Center", "Organizations, users, roles & audit logs"),
 ]
+
+
+def _hash_password(raw_password: str) -> str:
+    """Produces a salted PBKDF2-SHA256 password hash string."""
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        raw_password.encode("utf-8"),
+        salt.encode("utf-8"),
+        100_000,
+    ).hex()
+    return f"pbkdf2_sha256$100000${salt}${digest}"
 
 
 @st.cache_resource
@@ -367,6 +381,11 @@ def render_admin_center(
         with st.form("admin_add_user_form"):
             new_u_name = st.text_input("Display Name", placeholder="e.g., Coach Freel")
             new_u_email = st.text_input("Email Address", placeholder="e.g., coach.freel@gardnerswim.org")
+            new_u_password = st.text_input(
+                "Password",
+                type="password",
+                placeholder="Leave blank to generate a locked placeholder hash",
+            )
             u_c1, u_c2 = st.columns(2)
             new_u_role = u_c1.selectbox(
                 "Initial Role",
@@ -388,6 +407,8 @@ def render_admin_center(
                     st.error("Both Display Name and Email Address are required.")
                 else:
                     try:
+                        raw_secret = new_u_password.strip() or secrets.token_urlsafe(24)
+                        hashed_pw = _hash_password(raw_secret)
                         with repo.session() as session:
                             existing_u = session.scalar(select(User).where(func.lower(User.email) == cleaned_email))
                             if existing_u is not None:
@@ -396,6 +417,7 @@ def render_admin_center(
                                 created_u = User(
                                     email=cleaned_email,
                                     display_name=cleaned_name,
+                                    password_hash=hashed_pw,
                                     is_active=bool(new_u_active),
                                 )
                                 session.add(created_u)
