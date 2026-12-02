@@ -289,13 +289,13 @@ def render_admin_center(
     repo: SwimRepository,
     selected_org: Organization | None,
     active_user: User | None = None,
+    selected_season: Season | None = None,
 ) -> None:
     st.markdown("## Administration Center")
     if not selected_org:
         st.warning("Select an Organization in the top context bar first.")
         return
 
-    st.subheader(f"Seasons — {selected_org.name}")
     with repo.session() as session:
         org_seasons = list(
             session.scalars(
@@ -304,6 +304,19 @@ def render_admin_center(
                 .order_by(Season.label.desc())
             ).all()
         )
+        org_teams = list(
+            session.scalars(
+                select(Team)
+                .where(Team.org_id == selected_org.id, Team.is_active.is_(True))
+                .order_by(Team.code)
+            ).all()
+        )
+        if not org_teams:
+            org_teams = list(
+                session.scalars(select(Team).where(Team.is_active.is_(True)).order_by(Team.code)).all()
+            )
+        all_users = list(session.scalars(select(User).order_by(User.id)).all())
+        all_assignments = list(session.scalars(select(RoleAssignment).order_by(RoleAssignment.id)).all())
         logs = list(
             session.scalars(
                 select(AuditLog)
@@ -313,6 +326,231 @@ def render_admin_center(
             ).all()
         )
 
+    team_by_id = {t.id: t for t in org_teams}
+    season_by_id = {s.id: s for s in org_seasons}
+    user_by_id = {u.id: u for u in all_users}
+
+    # --- Users & Role Assignments ---
+    st.subheader("Users & Role Assignments")
+    user_table_rows: list[dict[str, Any]] = []
+    for u in all_users:
+        u_roles = [ra for ra in all_assignments if ra.user_id == u.id]
+        role_summaries = []
+        for ra in u_roles:
+            scope_parts: list[str] = []
+            if ra.team_id and ra.team_id in team_by_id:
+                scope_parts.append(team_by_id[ra.team_id].code)
+            if ra.season_id and ra.season_id in season_by_id:
+                scope_parts.append(season_by_id[ra.season_id].label)
+            scope_txt = f" ({', '.join(scope_parts)})" if scope_parts else " (Org-wide)"
+            role_summaries.append(f"{ra.role.value}{scope_txt}")
+
+        user_table_rows.append(
+            {
+                "ID": u.id,
+                "Display Name": u.display_name,
+                "Email": u.email,
+                "Active": u.is_active,
+                "Assigned Roles": "; ".join(role_summaries) if role_summaries else "—",
+            }
+        )
+
+    if user_table_rows:
+        st.dataframe(user_table_rows, width="stretch", hide_index=True)
+    else:
+        st.info("No users found.")
+
+    add_user_col, assign_role_col = st.columns(2)
+
+    with add_user_col:
+        st.markdown("#### Add New User")
+        with st.form("admin_add_user_form"):
+            new_u_name = st.text_input("Display Name", placeholder="e.g., Coach Freel")
+            new_u_email = st.text_input("Email Address", placeholder="e.g., coach.freel@gardnerswim.org")
+            u_c1, u_c2 = st.columns(2)
+            new_u_role = u_c1.selectbox(
+                "Initial Role",
+                options=[r for r in RoleCode],
+                format_func=lambda r: r.value,
+                index=list(RoleCode).index(RoleCode.HEAD_COACH) if RoleCode.HEAD_COACH in RoleCode else 0,
+            )
+            new_u_team_id = u_c2.selectbox(
+                "Scope to Team (Optional)",
+                options=[None] + [t.id for t in org_teams],
+                format_func=lambda tid: "All Teams (Org-wide)" if tid is None else f"{team_by_id[tid].code} — {team_by_id[tid].name}",
+            )
+            new_u_active = st.checkbox("Active Account", value=True)
+
+            if st.form_submit_button("Create User", type="primary"):
+                cleaned_email = new_u_email.strip().lower()
+                cleaned_name = new_u_name.strip()
+                if not cleaned_name or not cleaned_email:
+                    st.error("Both Display Name and Email Address are required.")
+                else:
+                    try:
+                        with repo.session() as session:
+                            existing_u = session.scalar(select(User).where(func.lower(User.email) == cleaned_email))
+                            if existing_u is not None:
+                                st.error(f"A user with email `{cleaned_email}` already exists.")
+                            else:
+                                created_u = User(
+                                    email=cleaned_email,
+                                    display_name=cleaned_name,
+                                    is_active=bool(new_u_active),
+                                )
+                                session.add(created_u)
+                                session.flush()
+
+                                session.add(
+                                    RoleAssignment(
+                                        user_id=created_u.id,
+                                        org_id=selected_org.id,
+                                        team_id=new_u_team_id,
+                                        season_id=selected_season.id if selected_season else None,
+                                        role=new_u_role,
+                                    )
+                                )
+                                repo.record_audit(
+                                    session,
+                                    action="admin.user_created",
+                                    entity_type="user",
+                                    entity_id=created_u.id,
+                                    org_id=selected_org.id,
+                                    actor_user_id=active_user.id if active_user else None,
+                                    details={
+                                        "email": cleaned_email,
+                                        "display_name": cleaned_name,
+                                        "role": new_u_role.value,
+                                        "team_id": new_u_team_id,
+                                    },
+                                )
+                                session.commit()
+                                st.success(f"Created user **{cleaned_name}** (`{cleaned_email}`) with role `{new_u_role.value}`.")
+                                st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not create user: {exc}")
+
+    with assign_role_col:
+        st.markdown("#### Assign Role or Toggle User Status")
+        if all_users:
+            with st.form("admin_assign_role_form"):
+                target_u_id = st.selectbox(
+                    "Select User",
+                    options=[u.id for u in all_users],
+                    format_func=lambda uid: f"{user_by_id[uid].display_name} ({user_by_id[uid].email})",
+                )
+                r_c1, r_c2 = st.columns(2)
+                role_to_add = r_c1.selectbox(
+                    "Role to Assign",
+                    options=[r for r in RoleCode],
+                    format_func=lambda r: r.value,
+                )
+                team_scope_id = r_c2.selectbox(
+                    "Team Scope",
+                    options=[None] + [t.id for t in org_teams],
+                    format_func=lambda tid: "All Teams (Org-wide)" if tid is None else f"{team_by_id[tid].code} — {team_by_id[tid].name}",
+                    key="assign_role_team_scope",
+                )
+                target_u_obj = user_by_id[target_u_id]
+                new_status_active = st.checkbox("User Active", value=bool(target_u_obj.is_active))
+
+                b_c1, b_c2 = st.columns(2)
+                add_role_clicked = b_c1.form_submit_button("Add Role Assignment", type="primary")
+                save_status_clicked = b_c2.form_submit_button("Update Active Status")
+
+                if add_role_clicked or save_status_clicked:
+                    try:
+                        with repo.session() as session:
+                            db_u = session.get(User, target_u_id)
+                            if db_u is None:
+                                st.error("Selected user no longer exists.")
+                            else:
+                                if save_status_clicked:
+                                    db_u.is_active = bool(new_status_active)
+                                    repo.record_audit(
+                                        session,
+                                        action="admin.user_status_updated",
+                                        entity_type="user",
+                                        entity_id=db_u.id,
+                                        org_id=selected_org.id,
+                                        actor_user_id=active_user.id if active_user else None,
+                                        details={"is_active": bool(new_status_active)},
+                                    )
+                                if add_role_clicked:
+                                    dup_ra = session.scalar(
+                                        select(RoleAssignment).where(
+                                            RoleAssignment.user_id == db_u.id,
+                                            RoleAssignment.org_id == selected_org.id,
+                                            RoleAssignment.team_id.is_(team_scope_id) if team_scope_id is None else RoleAssignment.team_id == team_scope_id,
+                                            RoleAssignment.role == role_to_add,
+                                        )
+                                    )
+                                    if dup_ra is None:
+                                        session.add(
+                                            RoleAssignment(
+                                                user_id=db_u.id,
+                                                org_id=selected_org.id,
+                                                team_id=team_scope_id,
+                                                season_id=selected_season.id if selected_season else None,
+                                                role=role_to_add,
+                                            )
+                                        )
+                                        repo.record_audit(
+                                            session,
+                                            action="admin.role_assigned",
+                                            entity_type="user",
+                                            entity_id=db_u.id,
+                                            org_id=selected_org.id,
+                                            actor_user_id=active_user.id if active_user else None,
+                                            details={"role": role_to_add.value, "team_id": team_scope_id},
+                                        )
+                                session.commit()
+                                st.success(f"Updated **{db_u.display_name}**.")
+                                st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not update user/role: {exc}")
+
+        if all_assignments:
+            with st.expander("Remove Existing Role Assignment", expanded=False):
+                ra_by_id = {ra.id: ra for ra in all_assignments}
+                ra_to_remove_id = st.selectbox(
+                    "Select Role Assignment to Remove",
+                    options=[ra.id for ra in all_assignments],
+                    format_func=lambda rid: (
+                        f"#{rid} · {user_by_id[ra_by_id[rid].user_id].display_name if ra_by_id[rid].user_id in user_by_id else ra_by_id[rid].user_id} "
+                        f"→ {ra_by_id[rid].role.value}"
+                        + (
+                            f" ({team_by_id[ra_by_id[rid].team_id].code})"
+                            if (ra_by_id[rid].team_id and ra_by_id[rid].team_id in team_by_id)
+                            else ""
+                        )
+                    ),
+                    key="remove_role_assignment_sel",
+                )
+                if st.button("Remove Selected Role", key="remove_role_assignment_btn"):
+                    with repo.session() as session:
+                        db_ra = session.get(RoleAssignment, ra_to_remove_id)
+                        if db_ra is not None:
+                            removed_uid = db_ra.user_id
+                            removed_role = db_ra.role.value
+                            session.delete(db_ra)
+                            repo.record_audit(
+                                session,
+                                action="admin.role_removed",
+                                entity_type="user",
+                                entity_id=removed_uid,
+                                org_id=selected_org.id,
+                                actor_user_id=active_user.id if active_user else None,
+                                details={"assignment_id": ra_to_remove_id, "role": removed_role},
+                            )
+                            session.commit()
+                    st.success("Role assignment removed.")
+                    st.rerun()
+
+    st.divider()
+
+    # --- Seasons ---
+    st.subheader(f"Seasons — {selected_org.name}")
     existing_labels = {s.label.strip() for s in org_seasons}
 
     if org_seasons:
@@ -467,26 +705,34 @@ def main() -> None:
             selected_org = org_choice
 
     org_teams = [t for t in teams if selected_org is None or t.org_id == selected_org.id] or teams
-    selected_team = next(
-        (t for t in org_teams if t.id == st.session_state.get("selected_team_id")),
-        org_teams[0] if org_teams else None,
-    )
-    if selected_team is not None and "top_team_select" in st.session_state:
-        cur_widget_team = st.session_state["top_team_select"]
-        if getattr(cur_widget_team, "id", None) != selected_team.id and selected_team in org_teams:
-            st.session_state["top_team_select"] = selected_team
+    team_by_id = {t.id: t for t in org_teams}
+
+    pending_tid = st.session_state.pop("pending_top_team_id", None)
+    if pending_tid in team_by_id:
+        st.session_state["top_team_id_select"] = pending_tid
+        st.session_state["selected_team_id"] = pending_tid
+
+    if (
+        "top_team_id_select" not in st.session_state
+        or st.session_state["top_team_id_select"] not in team_by_id
+    ):
+        saved_tid = st.session_state.get("selected_team_id")
+        st.session_state["top_team_id_select"] = (
+            saved_tid if saved_tid in team_by_id else (org_teams[0].id if org_teams else None)
+        )
 
     with c_team:
         if org_teams:
-            team_choice = st.selectbox(
+            chosen_tid = st.selectbox(
                 "Team",
-                options=org_teams,
-                index=org_teams.index(selected_team) if selected_team in org_teams else 0,
-                format_func=lambda t: f"{t.name} ({t.code})",
-                key="top_team_select",
+                options=[t.id for t in org_teams],
+                format_func=lambda tid: f"{team_by_id[tid].name} ({team_by_id[tid].code})",
+                key="top_team_id_select",
             )
-            st.session_state["selected_team_id"] = team_choice.id
-            selected_team = team_choice
+            st.session_state["selected_team_id"] = chosen_tid
+            selected_team = team_by_id[chosen_tid]
+        else:
+            selected_team = None
 
     org_seasons = [s for s in seasons if selected_org is None or s.org_id == selected_org.id] or seasons
     default_season_obj = next((s for s in org_seasons if s.label == "2026-27"), org_seasons[0] if org_seasons else None)
@@ -646,7 +892,7 @@ def main() -> None:
             selected_season=selected_season,
         )
     elif current_center == "Administration Center":
-        render_admin_center(repo, selected_org, active_user)
+        render_admin_center(repo, selected_org, active_user, selected_season)
 
 
 if __name__ == "__main__":
