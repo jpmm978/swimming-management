@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 import hashlib
+import hmac
 import os
 import secrets
 from typing import Any
@@ -62,6 +63,27 @@ def _hash_password(raw_password: str) -> str:
         100_000,
     ).hex()
     return f"pbkdf2_sha256$100000${salt}${digest}"
+
+
+def _verify_password(raw_password: str, stored_hash: str | None) -> bool:
+    """Verifies a plaintext password against a stored PBKDF2-SHA256 hash."""
+    if not stored_hash or not raw_password:
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) == 4 and parts[0] == "pbkdf2_sha256":
+        _, iter_str, salt, expected_hex = parts
+        try:
+            iterations = int(iter_str)
+        except ValueError:
+            return False
+        computed = hashlib.pbkdf2_hmac(
+            "sha256",
+            raw_password.encode("utf-8"),
+            salt.encode("utf-8"),
+            iterations,
+        ).hex()
+        return hmac.compare_digest(computed, expected_hex)
+    return hmac.compare_digest(raw_password, stored_hash)
 
 
 @st.cache_resource
@@ -127,7 +149,9 @@ def get_allowed_centers(roles: set[RoleCode]) -> list[str]:
     if roles & ADMIN_ROLES:
         return [name for name, _ in NAV_CENTERS]
 
-    allowed = {"Dashboard", "Live Center"}
+    allowed = {"Live Center"}
+    if roles:
+        allowed.add("Dashboard")
     if roles & COACH_ROLES:
         allowed |= {"Team Center", "Coach Center", "Performance Center", "Meet Center"}
     if roles & MEET_OP_ROLES:
@@ -148,10 +172,13 @@ def load_context_options(repo: SwimRepository) -> dict[str, Any]:
         meets = session.scalars(select(Meet).order_by(Meet.meet_date.desc())).all()
         users = session.scalars(select(User).where(User.is_active.is_(True)).order_by(User.id)).all()
 
+        assignments = session.scalars(select(RoleAssignment)).all()
         user_role_map: dict[int, list[RoleCode]] = {u.id: [] for u in users}
-        for ra in session.scalars(select(RoleAssignment)).all():
+        user_assignments_map: dict[int, list[RoleAssignment]] = {u.id: [] for u in users}
+        for ra in assignments:
             if ra.user_id in user_role_map:
                 user_role_map[ra.user_id].append(ra.role)
+                user_assignments_map[ra.user_id].append(ra)
 
     return {
         "orgs": orgs,
@@ -160,6 +187,7 @@ def load_context_options(repo: SwimRepository) -> dict[str, Any]:
         "meets": meets,
         "users": users,
         "user_role_map": user_role_map,
+        "user_assignments_map": user_assignments_map,
     }
 
 
@@ -181,7 +209,9 @@ def render_dashboard(
         if (roles & MEET_OP_ROLES)
         else "Official / Referee"
         if (roles & OFFICIAL_ROLES)
-        else "Spectator / Member"
+        else "Parent / Athlete"
+        if (roles & {RoleCode.PARENT, RoleCode.ATHLETE})
+        else "Spectator"
     )
 
     st.markdown(f"## {primary_role} Dashboard")
@@ -227,15 +257,19 @@ def render_dashboard(
                 f"Status: `{selected_meet.status.value}`"
             )
         else:
-            st.info("No active meet selected yet. Create or select a meet in **Meet Center**.")
+            st.info("No active meet selected yet.")
 
     with right_col:
         st.subheader("Quick Actions")
-        if st.button("Open Meet Center", width="stretch", type="primary"):
+        allowed = get_allowed_centers(roles)
+        if "Meet Center" in allowed and st.button("Open Meet Center", width="stretch", type="primary"):
             st.session_state["active_center"] = "Meet Center"
             st.rerun()
-        if st.button("Manage Roster in Team Center", width="stretch"):
-            st.session_state["active_center"] = "Team Center"
+        if "Live Center" in allowed and st.button("Open Live Scoreboard", width="stretch"):
+            st.session_state["active_center"] = "Live Center"
+            st.rerun()
+        if "Performance Center" in allowed and st.button("View Times & Standards", width="stretch"):
+            st.session_state["active_center"] = "Performance Center"
             st.rerun()
         if active_user:
             st.caption(f"Signed in as `{active_user.display_name}` ({active_user.email})")
@@ -344,7 +378,6 @@ def render_admin_center(
     season_by_id = {s.id: s for s in org_seasons}
     user_by_id = {u.id: u for u in all_users}
 
-    # --- Users & Role Assignments ---
     st.subheader("Users & Role Assignments")
     user_table_rows: list[dict[str, Any]] = []
     for u in all_users:
@@ -384,7 +417,7 @@ def render_admin_center(
             new_u_password = st.text_input(
                 "Password",
                 type="password",
-                placeholder="Leave blank to generate a locked placeholder hash",
+                placeholder="Set user login password",
             )
             u_c1, u_c2 = st.columns(2)
             new_u_role = u_c1.selectbox(
@@ -405,10 +438,11 @@ def render_admin_center(
                 cleaned_name = new_u_name.strip()
                 if not cleaned_name or not cleaned_email:
                     st.error("Both Display Name and Email Address are required.")
+                elif not new_u_password.strip():
+                    st.error("A password is required so the user can sign in.")
                 else:
                     try:
-                        raw_secret = new_u_password.strip() or secrets.token_urlsafe(24)
-                        hashed_pw = _hash_password(raw_secret)
+                        hashed_pw = _hash_password(new_u_password.strip())
                         with repo.session() as session:
                             existing_u = session.scalar(select(User).where(func.lower(User.email) == cleaned_email))
                             if existing_u is not None:
@@ -453,7 +487,7 @@ def render_admin_center(
                         st.error(f"Could not create user: {exc}")
 
     with assign_role_col:
-        st.markdown("#### Assign Role or Toggle User Status")
+        st.markdown("#### Assign Role, Reset Password, or Toggle Status")
         if all_users:
             with st.form("admin_assign_role_form"):
                 target_u_id = st.selectbox(
@@ -473,12 +507,16 @@ def render_admin_center(
                     format_func=lambda tid: "All Teams (Org-wide)" if tid is None else f"{team_by_id[tid].code} — {team_by_id[tid].name}",
                     key="assign_role_team_scope",
                 )
+                reset_pw_input = st.text_input(
+                    "New Password (Optional — leave blank to keep current)",
+                    type="password",
+                )
                 target_u_obj = user_by_id[target_u_id]
                 new_status_active = st.checkbox("User Active", value=bool(target_u_obj.is_active))
 
                 b_c1, b_c2 = st.columns(2)
                 add_role_clicked = b_c1.form_submit_button("Add Role Assignment", type="primary")
-                save_status_clicked = b_c2.form_submit_button("Update Active Status")
+                save_status_clicked = b_c2.form_submit_button("Save Status / Password")
 
                 if add_role_clicked or save_status_clicked:
                     try:
@@ -489,14 +527,19 @@ def render_admin_center(
                             else:
                                 if save_status_clicked:
                                     db_u.is_active = bool(new_status_active)
+                                    if reset_pw_input.strip():
+                                        db_u.password_hash = _hash_password(reset_pw_input.strip())
                                     repo.record_audit(
                                         session,
-                                        action="admin.user_status_updated",
+                                        action="admin.user_updated",
                                         entity_type="user",
                                         entity_id=db_u.id,
                                         org_id=selected_org.id,
                                         actor_user_id=active_user.id if active_user else None,
-                                        details={"is_active": bool(new_status_active)},
+                                        details={
+                                            "is_active": bool(new_status_active),
+                                            "password_reset": bool(reset_pw_input.strip()),
+                                        },
                                     )
                                 if add_role_clicked:
                                     dup_ra = session.scalar(
@@ -571,7 +614,6 @@ def render_admin_center(
 
     st.divider()
 
-    # --- Seasons ---
     st.subheader(f"Seasons — {selected_org.name}")
     existing_labels = {s.label.strip() for s in org_seasons}
 
@@ -694,22 +736,57 @@ def main() -> None:
     meets: list[Meet] = ctx["meets"]
     users: list[User] = ctx["users"]
     user_role_map: dict[int, list[RoleCode]] = ctx["user_role_map"]
+    user_assignments_map: dict[int, list[RoleAssignment]] = ctx["user_assignments_map"]
+
+    # Handle direct spectator query param (?view=spectator or ?view=parents)
+    qp_view = str(st.query_params.get("view", "")).strip().lower()
+    is_spectator_url = qp_view in {"spectator", "parents", "live"}
+    if is_spectator_url:
+        st.session_state["authenticated_user_id"] = None
+        st.session_state["active_center"] = "Live Center"
+        qp_meet = str(st.query_params.get("meet", "")).strip()
+        if qp_meet.isdigit():
+            st.session_state["selected_meet_id"] = int(qp_meet)
 
     if "active_center" not in st.session_state:
-        st.session_state["active_center"] = "Dashboard"
+        st.session_state["active_center"] = "Live Center" if is_spectator_url else "Dashboard"
+
+    # Authentication state (never defaults to an admin account automatically)
+    auth_uid = st.session_state.get("authenticated_user_id")
+    active_user = next((u for u in users if u.id == auth_uid), None)
+    if auth_uid is not None and active_user is None:
+        st.session_state["authenticated_user_id"] = None
 
     with st.sidebar:
         st.markdown("### SWIM MANAGEMENT")
-        user_options = {u.id: f"{u.display_name} ({u.email})" for u in users}
-        default_user_id = users[0].id if users else None
-        active_user_id = st.selectbox(
-            "Active User / Role Context",
-            options=list(user_options.keys()) if user_options else [None],
-            format_func=lambda uid: user_options.get(uid, "Guest Spectator"),
-            index=0 if default_user_id else 0,
-            key="sidebar_active_user_id",
-        )
-        active_user = next((u for u in users if u.id == active_user_id), None)
+        if active_user is not None:
+            st.success(f"Signed in: **{active_user.display_name}**")
+            st.caption(active_user.email)
+            if st.button("Sign Out", width="stretch", key="sidebar_sign_out_btn"):
+                st.session_state["authenticated_user_id"] = None
+                st.session_state["active_center"] = "Live Center"
+                st.rerun()
+        else:
+            st.info("Viewing as **Guest Spectator** (Read-Only)")
+            if not is_spectator_url:
+                with st.expander("Staff / Coach / Parent Sign In", expanded=True):
+                    with st.form("sidebar_login_form"):
+                        login_email = st.text_input("Email", placeholder="you@school.org")
+                        login_pw = st.text_input("Password", type="password")
+                        if st.form_submit_button("Sign In", type="primary", width="stretch"):
+                            cleaned_login_email = login_email.strip().lower()
+                            matched_u = next(
+                                (u for u in users if u.email.strip().lower() == cleaned_login_email),
+                                None,
+                            )
+                            if matched_u is not None and _verify_password(
+                                login_pw, getattr(matched_u, "password_hash", None)
+                            ):
+                                st.session_state["authenticated_user_id"] = matched_u.id
+                                st.session_state["active_center"] = "Dashboard"
+                                st.rerun()
+                            else:
+                                st.error("Invalid email or password.")
 
     c_org, c_team, c_season, c_meet = st.columns([1.4, 1.3, 1.0, 1.5])
 
@@ -727,6 +804,17 @@ def main() -> None:
             selected_org = org_choice
 
     org_teams = [t for t in teams if selected_org is None or t.org_id == selected_org.id] or teams
+
+    # Scope visible teams if the signed-in user only has team-scoped assignments
+    if active_user is not None:
+        u_assigns = user_assignments_map.get(active_user.id, [])
+        has_global_org_role = any(ra.team_id is None for ra in u_assigns)
+        scoped_tids = {ra.team_id for ra in u_assigns if ra.team_id is not None}
+        if not has_global_org_role and scoped_tids:
+            scoped_list = [t for t in org_teams if t.id in scoped_tids]
+            if scoped_list:
+                org_teams = scoped_list
+
     team_by_id = {t.id: t for t in org_teams}
 
     pending_tid = st.session_state.pop("pending_top_team_id", None)
@@ -789,22 +877,29 @@ def main() -> None:
         st.session_state["selected_meet_id"] = meet_choice.id if meet_choice else None
         selected_meet = meet_choice
 
-    with repo.session() as session:
-        org_roles = repo.get_user_roles(
-            session,
-            active_user.id if active_user else None,
-            org_id=selected_org.id if selected_org else None,
-            team_id=None,
-            season_id=selected_season.id if selected_season else None,
-        )
-        team_roles = repo.get_user_roles(
-            session,
-            active_user.id if active_user else None,
-            org_id=selected_org.id if selected_org else None,
-            team_id=selected_team.id if selected_team else None,
-            season_id=selected_season.id if selected_season else None,
-        )
-        active_roles = set(org_roles) | set(team_roles) | set(user_role_map.get(active_user.id, []) if active_user else [])
+    if active_user is not None:
+        with repo.session() as session:
+            org_roles = repo.get_user_roles(
+                session,
+                active_user.id,
+                org_id=selected_org.id if selected_org else None,
+                team_id=None,
+                season_id=selected_season.id if selected_season else None,
+            )
+            team_roles = repo.get_user_roles(
+                session,
+                active_user.id,
+                org_id=selected_org.id if selected_org else None,
+                team_id=selected_team.id if selected_team else None,
+                season_id=selected_season.id if selected_season else None,
+            )
+            active_roles = set(org_roles) | set(team_roles) | set(user_role_map.get(active_user.id, []))
+    else:
+        active_roles = set()
+
+    # Determine whether the signed-in user has write permissions in Team/Performance centers
+    can_write_team_data = bool(active_roles & (ADMIN_ROLES | COACH_ROLES | MEET_OP_ROLES))
+    writer_user_for_views = active_user if can_write_team_data else None
 
     allowed_centers = get_allowed_centers(active_roles)
     if st.session_state["active_center"] not in allowed_centers:
@@ -824,8 +919,8 @@ def main() -> None:
                     st.session_state["active_center"] = center_name
                     st.rerun()
 
-        if active_user and active_user.id in user_role_map:
-            role_labels = ", ".join(r.value for r in user_role_map[active_user.id]) or "spectator"
+        if active_user is not None:
+            role_labels = ", ".join(sorted(r.value for r in active_roles)) or "spectator"
             st.caption(f"Roles: `{role_labels}`")
 
     pending_count = len(outbox.list_items(statuses=("PENDING",)))
@@ -858,7 +953,7 @@ def main() -> None:
     elif current_center == "Team Center":
         render_team_center_view(
             repo,
-            active_user=active_user,
+            active_user=writer_user_for_views,
             selected_org=selected_org,
             selected_team=selected_team,
             selected_season=selected_season,
@@ -885,7 +980,7 @@ def main() -> None:
     elif current_center == "Performance Center":
         render_performance_center_view(
             repo,
-            active_user=active_user,
+            active_user=writer_user_for_views,
             selected_org=selected_org,
             selected_team=selected_team,
             selected_season=selected_season,
