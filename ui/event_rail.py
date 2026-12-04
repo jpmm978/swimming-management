@@ -5,42 +5,35 @@ import streamlit as st
 def inject_event_rail_css() -> None:
     st.markdown("""
     <style>
-        div[data-testid="stVerticalBlock"] .sc-rail-item button {
-            width: 100%;
-            text-align: left !important;
-            justify-content: flex-start !important;
-            padding: 8px 12px !important;
+        /* Tighten vertical spacing inside the Meet Events rail */
+        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) {
+            gap: 0.35rem !important;
+        }
+        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) div[data-testid="stButton"] {
+            margin-bottom: 0 !important;
+        }
+        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) div[data-testid="stButton"] > button {
+            width: 100% !important;
+            min-height: 2.15rem !important;
+            padding: 0.35rem 0.65rem !important;
             border-radius: 6px !important;
-            font-size: 0.85rem !important;
+            font-size: 0.83rem !important;
             font-weight: 500 !important;
-            margin-bottom: 4px !important;
-            transition: all 0.12s ease;
+            display: flex !important;
+            justify-content: flex-start !important;
+            text-align: left !important;
+            background-color: #F8FAFC;
+            border: 1px solid #E2E8F0;
+            color: #334155;
         }
-        /* Completed / Has Entered Data -> Green */
-        .sc-rail-entered button {
-            background-color: #DCFCE7 !important;
-            border: 1px solid #86EFAC !important;
-            color: #14532D !important;
+        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) div[data-testid="stButton"] > button p {
+            text-align: left !important;
+            width: 100% !important;
+            margin: 0 !important;
         }
-        .sc-rail-entered button:hover {
-            background-color: #BBF7D0 !important;
-        }
-        /* Seeded / In Progress -> Amber */
-        .sc-rail-seeded button {
-            background-color: #FEF3C7 !important;
-            border: 1px solid #FDE68A !important;
-            color: #78350F !important;
-        }
-        /* Empty / Upcoming -> Neutral */
-        .sc-rail-empty button {
-            background-color: #F8FAFC !important;
-            border: 1px solid #E2E8F0 !important;
-            color: #475569 !important;
-        }
-        /* Active Selected Event Ring */
-        .sc-rail-active button {
-            box-shadow: 0 0 0 2px #1D6CE0 !important;
-            font-weight: 700 !important;
+        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) div[data-testid="stButton"] > button:hover {
+            background-color: #EFF6FF;
+            border-color: #93C5FD;
         }
     </style>
     """, unsafe_allow_html=True)
@@ -59,7 +52,7 @@ def render_event_rail(
     events: List[Dict[str, Any]],
     state_key: str = "mc_selected_event_code",
 ) -> Optional[Dict[str, Any]]:
-    """Renders the right-hand Swimcloud-style Event Navigator Rail."""
+    """Renders a compact, Swimcloud-style right-hand Event Navigator Rail."""
     inject_event_rail_css()
 
     if not events:
@@ -96,22 +89,9 @@ def render_event_rail(
             key=f"{state_key}_filter",
         )
 
-        next_pending = next(
-            (e for e in events if classify_event_state(e) != "entered"),
-            None,
-        )
-        if next_pending and next_pending["event_code"] != st.session_state[state_key]:
-            if st.button(
-                f"⏭ Next Pending: {next_pending['event_name']}",
-                use_container_width=True,
-                key=f"{state_key}_jump_next",
-            ):
-                st.session_state[state_key] = next_pending["event_code"]
-                st.rerun()
-
-        st.divider()
-
-        with st.container(height=540, border=False):
+        # Scrollable compact list of quick-link event buttons
+        with st.container(height=580, border=False):
+            st.markdown('<span class="sc-rail-anchor" style="display:none;"></span>', unsafe_allow_html=True)
             for ev in events:
                 ev_code = ev["event_code"]
                 ev_name = ev.get("event_name", ev_code)
@@ -125,26 +105,25 @@ def render_event_rail(
                     continue
 
                 is_active = ev_code == st.session_state[state_key]
-                icon = "✅" if state == "entered" else ("🟡" if state == "seeded" else "⚪")
-                count_badge = (
-                    f" ({ev.get('entered_count', 0)})"
-                    if state == "entered"
-                    else (f" [{ev.get('seeded_count', 0)} seeded]" if state == "seeded" else "")
-                )
+                if state == "entered":
+                    icon = "🟢"
+                    suffix = f" ({ev.get('entered_count', 0)})"
+                elif state == "seeded":
+                    icon = "🟡"
+                    suffix = f" [{ev.get('seeded_count', 0)}]"
+                else:
+                    icon = "⚪"
+                    suffix = ""
 
-                active_cls = " sc-rail-active" if is_active else ""
-                st.markdown(
-                    f'<div class="sc-rail-item sc-rail-{state}{active_cls}">',
-                    unsafe_allow_html=True,
-                )
+                active_prefix = "▶ " if is_active else ""
                 if st.button(
-                    f"{icon} {ev_name}{count_badge}",
+                    f"{active_prefix}{icon} {ev_name}{suffix}",
                     key=f"{state_key}_btn_{ev_code}",
+                    type="primary" if is_active else "secondary",
                     use_container_width=True,
                 ):
                     st.session_state[state_key] = ev_code
                     st.rerun()
-                st.markdown("</div>", unsafe_allow_html=True)
 
     return next(
         (e for e in events if e["event_code"] == st.session_state[state_key]),
