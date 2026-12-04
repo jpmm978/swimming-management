@@ -8,7 +8,7 @@ import io
 import os
 from typing import Any, Optional
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import case, create_engine, func, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -27,6 +27,7 @@ from db.schema import (
     OfficialResult,
     Organization,
     OrgType,
+    QualifyingStandard,
     ResultRevision,
     ResultState,
     RoleAssignment,
@@ -1202,3 +1203,191 @@ class SwimRepository:
             )
             session.commit()
             return meet
+
+    def get_meet_event_summaries(self, meet_id: int) -> list[dict[str, Any]]:
+        """
+        Returns ordered event summary dicts for the Meet Center right-hand rail.
+        Any event with recorded times, DQs, exhibition marks, or points flips green.
+        """
+        entered_condition = (
+            (OfficialResult.final_time_ms.is_not(None))
+            | (OfficialResult.diving_score.is_not(None))
+            | (OfficialResult.points_awarded > 0)
+            | (OfficialResult.state.in_([
+                ResultState.OFFICIAL,
+                ResultState.DISQUALIFIED,
+                ResultState.EXHIBITION,
+            ]))
+        )
+
+        with self.session() as session:
+            stmt = (
+                select(
+                    Entry.event_code,
+                    func.count(Entry.id).label("seeded_count"),
+                    func.coalesce(
+                        func.sum(case((entered_condition, 1), else_=0)),
+                        0,
+                    ).label("entered_count"),
+                    func.max(
+                        case((OfficialResult.state == ResultState.OFFICIAL, 1), else_=0)
+                    ).label("has_official"),
+                )
+                .outerjoin(
+                    OfficialResult,
+                    (OfficialResult.entry_id == Entry.id) & (OfficialResult.meet_id == meet_id),
+                )
+                .where(Entry.meet_id == meet_id)
+                .group_by(Entry.event_code)
+                .order_by(Entry.event_code.asc())
+            )
+
+            rows = session.execute(stmt).all()
+            return [
+                {
+                    "event_code": r.event_code,
+                    "event_name": r.event_code,
+                    "seeded_count": int(r.seeded_count or 0),
+                    "entered_count": int(r.entered_count or 0),
+                    "is_scored": bool(r.has_official),
+                }
+                for r in rows
+            ]
+
+    def get_event_entries_with_swimmers(
+        self,
+        meet_id: int,
+        event_code: str,
+        team_id: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Fetches entries, seed times (ms), official results, and DQ flags for an event."""
+        with self.session() as session:
+            stmt = (
+                select(Entry, Athlete, Team, OfficialResult)
+                .outerjoin(Athlete, Athlete.id == Entry.athlete_id)
+                .join(Team, Team.id == Entry.team_id)
+                .outerjoin(
+                    OfficialResult,
+                    (OfficialResult.entry_id == Entry.id) & (OfficialResult.meet_id == meet_id),
+                )
+                .where(Entry.meet_id == meet_id, Entry.event_code == event_code)
+                .order_by(Entry.id.asc())
+            )
+            if team_id is not None:
+                stmt = stmt.where(Entry.team_id == team_id)
+
+            out: list[dict[str, Any]] = []
+            for entry, athlete, team, res in session.execute(stmt).all():
+                if athlete is None:
+                    swimmer_name = f"{team.code} Relay"
+                else:
+                    first = athlete.preferred_name or athlete.first_name
+                    swimmer_name = f"{first} {athlete.last_name}".strip()
+
+                state = res.state if res else None
+                is_dq = state == ResultState.DISQUALIFIED
+                is_exh = bool(entry.is_exhibition) or (state == ResultState.EXHIBITION)
+
+                out.append({
+                    "entry_id": entry.id,
+                    "athlete_id": entry.athlete_id,
+                    "swimmer_name": swimmer_name,
+                    "team_id": team.id,
+                    "team_code": team.code,
+                    "is_relay": bool(entry.is_relay),
+                    "seed_time_ms": entry.seed_time_ms,
+                    "final_time_ms": res.final_time_ms if res else None,
+                    "diving_score": float(res.diving_score) if res and res.diving_score is not None else None,
+                    "place": res.place if res else None,
+                    "points": float(res.points_awarded) if res and res.points_awarded is not None else 0.0,
+                    "state": state.value if state else None,
+                    "is_dq": is_dq,
+                    "is_exhibition": is_exh,
+                })
+            return out
+
+    def save_event_results_batch(
+        self,
+        *,
+        actor_user_id: int,
+        meet_id: int,
+        event_code: str,
+        updates: list[dict[str, Any]],
+        mark_official: bool = False,
+    ) -> None:
+        """
+        Saves batch heat/event times via `upsert_official_result` so role checks,
+        `MeetLockedError`, `ResultRevision`, and `AuditLog` remain fully enforced.
+        """
+        for row in updates:
+            entry_id = row["entry_id"]
+            is_dq = bool(row.get("is_dq", False))
+            is_exh = bool(row.get("is_exhibition", False))
+            final_ms = None if is_dq else row.get("final_time_ms")
+
+            if final_ms is None and not is_dq and not is_exh:
+                continue
+
+            if is_dq:
+                new_state = ResultState.DISQUALIFIED
+            elif is_exh:
+                new_state = ResultState.EXHIBITION
+            elif mark_official:
+                new_state = ResultState.OFFICIAL
+            else:
+                new_state = ResultState.PRELIMINARY
+
+            self.upsert_official_result(
+                actor_user_id=actor_user_id,
+                meet_id=meet_id,
+                entry_id=entry_id,
+                event_code=event_code,
+                state=new_state,
+                final_time_ms=final_ms,
+                revision_reason="Batch time entry via Meet Center",
+                mark_verified=mark_official,
+            )
+
+            if is_dq:
+                with self.session() as session:
+                    existing_dq = session.scalar(
+                        select(DisqualificationReport).where(
+                            DisqualificationReport.meet_id == meet_id,
+                            DisqualificationReport.entry_id == entry_id,
+                            DisqualificationReport.status != DQStatus.REJECTED,
+                        )
+                    )
+                if existing_dq is None:
+                    self.submit_dq_report(
+                        actor_user_id=actor_user_id,
+                        meet_id=meet_id,
+                        entry_id=entry_id,
+                        event_code=event_code,
+                        rule_code="DECK_DQ",
+                        description="Disqualification logged during Meet Center entry",
+                    )
+
+    def get_event_miaa_cuts(
+        self,
+        event_code: str,
+        standard_set_id: Optional[int] = None,
+    ) -> dict[str, Optional[int]]:
+        """Looks up MIAA Sectional and State D1/D2 cutoff times (in ms) from `QualifyingStandard`."""
+        with self.session() as session:
+            stmt = select(QualifyingStandard).where(QualifyingStandard.event_code == event_code)
+            if standard_set_id is not None:
+                stmt = stmt.where(QualifyingStandard.standard_set_id == standard_set_id)
+
+            rows = session.scalars(stmt).all()
+            cuts: dict[str, Optional[int]] = {"sectional": None, "state_d1": None, "state_d2": None}
+            for r in rows:
+                if r.cutoff_time_ms is None:
+                    continue
+                lvl = f"{r.level_code} {r.level_label}".lower()
+                if "d1" in lvl or "division 1" in lvl or "div 1" in lvl:
+                    cuts["state_d1"] = r.cutoff_time_ms
+                elif "d2" in lvl or "division 2" in lvl or "div 2" in lvl:
+                    cuts["state_d2"] = r.cutoff_time_ms
+                elif "sect" in lvl:
+                    cuts["sectional"] = r.cutoff_time_ms
+            return cuts
