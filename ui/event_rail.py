@@ -3,75 +3,32 @@ import streamlit as st
 
 
 def inject_event_rail_css() -> None:
-    st.markdown("""
-    <style>
-        /* Compact vertical spacing inside the Meet Events rail */
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) {
-            gap: 0.35rem !important;
-        }
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) > div:has(.sc-state-flag) {
-            display: none !important;
-        }
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) div[data-testid="stButton"] {
-            margin-bottom: 0 !important;
-        }
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) div[data-testid="stButton"] > button {
-            width: 100% !important;
-            min-height: 2.15rem !important;
-            padding: 0.35rem 0.65rem !important;
-            border-radius: 6px !important;
-            font-size: 0.83rem !important;
-            font-weight: 500 !important;
-            display: flex !important;
-            justify-content: flex-start !important;
-            text-align: left !important;
-            background-color: #F8FAFC !important;
-            border: 1px solid #E2E8F0 !important;
-            color: #334155 !important;
-            transition: all 0.12s ease;
-        }
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) div[data-testid="stButton"] > button p {
-            text-align: left !important;
-            width: 100% !important;
-            margin: 0 !important;
-        }
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) div[data-testid="stButton"] > button:hover {
-            background-color: #EFF6FF !important;
-            border-color: #93C5FD !important;
-        }
-
-        /* Seeded (entries present, awaiting times) -> Soft Amber */
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) > div:has(.sc-state-seeded) + div[data-testid="stElementContainer"] div[data-testid="stButton"] > button,
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) > div:has(.sc-state-seeded) + div div[data-testid="stButton"] > button {
-            background-color: #FEF3C7 !important;
-            border: 1px solid #FCD34D !important;
-            color: #78350F !important;
-        }
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) > div:has(.sc-state-seeded) + div div[data-testid="stButton"] > button:hover {
-            background-color: #FDE68A !important;
-        }
-
-        /* Entered / Scored -> Full Emerald Green Fill */
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) > div:has(.sc-state-entered) + div[data-testid="stElementContainer"] div[data-testid="stButton"] > button,
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) > div:has(.sc-state-entered) + div div[data-testid="stButton"] > button {
-            background-color: #DCFCE7 !important;
-            border: 1px solid #4ADE80 !important;
-            color: #14532D !important;
-            font-weight: 600 !important;
-        }
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) > div:has(.sc-state-entered) + div div[data-testid="stButton"] > button:hover {
-            background-color: #BBF7D0 !important;
-            border-color: #22C55E !important;
-        }
-
-        /* Active Selected Event -> Crisp Blue Focus Ring */
-        div[data-testid="stVerticalBlock"]:has(.sc-rail-anchor) div[data-testid="stButton"] > button[kind="primary"] {
-            box-shadow: 0 0 0 2px #1D6CE0 !important;
-            border-color: #1D6CE0 !important;
-            font-weight: 700 !important;
-        }
-    </style>
-    """, unsafe_allow_html=True)
+    st.markdown(
+        """
+        <style>
+            div[data-testid="stVerticalBlock"]:has(.sc-rail-box) {
+                gap: 0.3rem !important;
+            }
+            div[data-testid="stVerticalBlock"]:has(.sc-rail-box) div[data-testid="stButton"] > button {
+                width: 100% !important;
+                min-height: 2.1rem !important;
+                padding: 0.3rem 0.6rem !important;
+                border-radius: 6px !important;
+                font-size: 0.82rem !important;
+                font-weight: 500 !important;
+                display: flex !important;
+                justify-content: flex-start !important;
+                text-align: left !important;
+            }
+            div[data-testid="stVerticalBlock"]:has(.sc-rail-box) div[data-testid="stButton"] > button p {
+                text-align: left !important;
+                width: 100% !important;
+                margin: 0 !important;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def classify_event_state(ev: Dict[str, Any]) -> str:
@@ -87,7 +44,7 @@ def render_event_rail(
     events: List[Dict[str, Any]],
     state_key: str = "mc_selected_event_code",
 ) -> Optional[Dict[str, Any]]:
-    """Renders a compact, Swimcloud-style right-hand Event Navigator Rail."""
+    """Renders a compact right-hand Event Navigator Rail."""
     inject_event_rail_css()
 
     if not events:
@@ -109,12 +66,16 @@ def render_event_rail(
             unsafe_allow_html=True,
         )
 
-        search_q = st.text_input(
-            "Filter events",
-            placeholder="Search event code or name...",
-            label_visibility="collapsed",
-            key=f"{state_key}_search",
-        ).strip().lower()
+        search_q = (
+            st.text_input(
+                "Filter events",
+                placeholder="Search event code or name...",
+                label_visibility="collapsed",
+                key=f"{state_key}_search",
+            )
+            .strip()
+            .lower()
+        )
 
         filter_mode = st.segmented_control(
             "Status",
@@ -124,9 +85,8 @@ def render_event_rail(
             key=f"{state_key}_filter",
         )
 
-        # Scrollable compact list of quick-link event buttons
-        with st.container(height=580, border=False):
-            st.markdown('<span class="sc-rail-anchor sc-state-flag"></span>', unsafe_allow_html=True)
+        with st.container(height=560, border=False):
+            st.markdown('<div class="sc-rail-box" style="display:none;"></div>', unsafe_allow_html=True)
             for ev in events:
                 ev_code = ev["event_code"]
                 ev_name = ev.get("event_name", ev_code)
@@ -150,12 +110,9 @@ def render_event_rail(
                     icon = "⚪"
                     suffix = ""
 
-                # Hidden state marker (display:none so it adds zero vertical height)
-                st.markdown(f'<span class="sc-state-flag sc-state-{state}"></span>', unsafe_allow_html=True)
-
-                active_prefix = "▶ " if is_active else ""
+                prefix = "▶ " if is_active else ""
                 if st.button(
-                    f"{active_prefix}{icon} {ev_name}{suffix}",
+                    f"{prefix}{icon} {ev_name}{suffix}",
                     key=f"{state_key}_btn_{ev_code}",
                     type="primary" if is_active else "secondary",
                     use_container_width=True,
