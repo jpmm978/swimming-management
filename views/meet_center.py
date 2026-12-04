@@ -271,9 +271,6 @@ def render_meet_center_view(
         with sb_boys:
             _render_gender_scoreboard("Boys Live Scoreboard", boys_scores, team_names_by_code)
 
-    # ------------------------------------------------------------------
-    # Swimcloud 2-Column Split: Left Workspace (73%) + Right Event Rail (27%)
-    # ------------------------------------------------------------------
     if selected_meet:
         main_col, rail_col = st.columns([2.7, 1], gap="medium")
     else:
@@ -1821,7 +1818,6 @@ def render_meet_center_view(
                     even_team_id=current_even_team.id if current_even_team else None,
                 )
 
-                # Swimcloud Event Metadata Header Card
                 ev_has_entered = any(
                     db_results.get(int(r["entry_id"])) is not None
                     for r in ev_seeded_rows
