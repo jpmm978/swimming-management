@@ -287,6 +287,83 @@ def _fetch_live_context(repo: SwimRepository, meet: Meet) -> dict:
     }
 
 
+@st.fragment(run_every=15)
+def _render_lobby_scoreboard_fragment(
+    repo: SwimRepository,
+    meet: Meet,
+    can_manage_pub: bool,
+) -> None:
+    ctx = _fetch_live_context(repo, meet)
+    snapshot = ctx["snapshot"]
+    team_name_by_code: dict[str, str] = ctx["team_name_by_code"]
+
+    if not snapshot.is_public and not can_manage_pub:
+        st.warning("This meet is currently restricted to authorized team and meet personnel.")
+        return
+
+    def _full_team_label(code: str) -> str:
+        return team_name_by_code.get(code, code)
+
+    st.markdown(
+        f"""
+        <div style="background:linear-gradient(135deg,#082f49 0%,#0c4a6e 60%,#0369a1 100%);
+                    color:#fff;padding:1.25rem 1.5rem;border-radius:12px;margin-bottom:1rem;
+                    box-shadow:0 4px 12px rgba(8,47,73,0.18);">
+          <div style="font-size:1.5rem;font-weight:800;letter-spacing:-0.01em;">{html.escape(snapshot.meet_name)}</div>
+          <div style="font-size:0.95rem;opacity:0.92;margin-top:0.2rem;">
+            {html.escape(snapshot.meet_date)} · {html.escape(snapshot.course)} ({snapshot.lane_count} Lanes) ·
+            Events Scored: {snapshot.completed_events} / {snapshot.total_scheduled_events} ·
+            Status: {html.escape(snapshot.meet_status.upper())}
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("Boys Team Score")
+        if snapshot.boys_team_scores:
+            for code, pts in sorted(snapshot.boys_team_scores.items(), key=lambda x: x[1], reverse=True):
+                st.metric(_full_team_label(code), f"{pts:.1f}")
+        else:
+            st.write("Awaiting scored boys events.")
+    with c2:
+        st.subheader("Girls Team Score")
+        if snapshot.girls_team_scores:
+            for code, pts in sorted(snapshot.girls_team_scores.items(), key=lambda x: x[1], reverse=True):
+                st.metric(_full_team_label(code), f"{pts:.1f}")
+        else:
+            st.write("Awaiting scored girls events.")
+
+    st.divider()
+    st.subheader("Latest Event Results")
+    if snapshot.rows:
+        _render_striped_table(
+            ["Event", "Place", "Team", "Competitor", "Mark", "Points", "Status"],
+            [
+                [
+                    f"#{r.event_number} {r.event_name}",
+                    r.place_display,
+                    _full_team_label(r.team_code),
+                    r.competitor_display,
+                    r.mark_display,
+                    r.points_display,
+                    _status_pill(
+                        r.verification_badge,
+                        "best" if "official" in r.verification_badge.lower() else "neutral",
+                    ),
+                ]
+                for r in snapshot.rows[-18:]
+            ],
+            right_align_cols={4, 5},
+            center_align_cols={1, 6},
+            bold_cols={4, 5},
+            html_cols={6},
+        )
+    else:
+        st.info("No results published yet.")
+
+
 def render_live_center_view(
     repo: SwimRepository,
     *,
@@ -376,61 +453,11 @@ def render_live_center_view(
                     st.markdown(f"Active Cutoffs: {active_cut_pills}")
 
     if mode == "Facility Scoreboard / Lobby Display":
-        st.markdown(
-            f"""
-            <div style="background:linear-gradient(135deg,#082f49 0%,#0c4a6e 60%,#0369a1 100%);
-                        color:#fff;padding:1.25rem 1.5rem;border-radius:12px;margin-bottom:1rem;
-                        box-shadow:0 4px 12px rgba(8,47,73,0.18);">
-              <div style="font-size:1.5rem;font-weight:800;letter-spacing:-0.01em;">{html.escape(snapshot.meet_name)}</div>
-              <div style="font-size:0.95rem;opacity:0.92;margin-top:0.2rem;">
-                {html.escape(snapshot.meet_date)} · {html.escape(snapshot.course)} ({snapshot.lane_count} Lanes) ·
-                Events Scored: {snapshot.completed_events} / {snapshot.total_scheduled_events} ·
-                Status: {html.escape(snapshot.meet_status.upper())}
-              </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        _render_lobby_scoreboard_fragment(
+            repo=repo,
+            meet=selected_meet,
+            can_manage_pub=can_manage_pub,
         )
-        c1, c2 = st.columns(2)
-        with c1:
-            st.subheader("Boys Team Score")
-            if snapshot.boys_team_scores:
-                for code, pts in sorted(snapshot.boys_team_scores.items(), key=lambda x: x[1], reverse=True):
-                    st.metric(_full_team_label(code), f"{pts:.1f}")
-            else:
-                st.write("Awaiting scored boys events.")
-        with c2:
-            st.subheader("Girls Team Score")
-            if snapshot.girls_team_scores:
-                for code, pts in sorted(snapshot.girls_team_scores.items(), key=lambda x: x[1], reverse=True):
-                    st.metric(_full_team_label(code), f"{pts:.1f}")
-            else:
-                st.write("Awaiting scored girls events.")
-
-        st.divider()
-        st.subheader("Latest Event Results")
-        if snapshot.rows:
-            _render_striped_table(
-                ["Event", "Place", "Team", "Competitor", "Mark", "Points", "Status"],
-                [
-                    [
-                        f"#{r.event_number} {r.event_name}",
-                        r.place_display,
-                        _full_team_label(r.team_code),
-                        r.competitor_display,
-                        r.mark_display,
-                        r.points_display,
-                        _status_pill(r.verification_badge, "best" if "official" in r.verification_badge.lower() else "neutral"),
-                    ]
-                    for r in snapshot.rows[-18:]
-                ],
-                right_align_cols={4, 5},
-                center_align_cols={1, 6},
-                bold_cols={4, 5},
-                html_cols={6},
-            )
-        else:
-            st.info("No results published yet.")
     else:
         latest_ev_text = "Awaiting first event"
         if snapshot.rows:
