@@ -778,8 +778,14 @@ def main() -> None:
         if qp_meet.isdigit():
             lobby_meet = next((m for m in meets if m.id == int(qp_meet)), None)
         else:
-            lobby_meet = next((m for m in meets if m.meet_date == date.today()), None) or (
-                meets[0] if meets else None
+            today = date.today()
+            today_meets = [m for m in meets if m.meet_date == today]
+            upcoming = sorted((m for m in meets if m.meet_date > today), key=lambda m: (m.meet_date, m.id))
+            past = sorted((m for m in meets if m.meet_date < today), key=lambda m: (m.meet_date, m.id), reverse=True)
+            lobby_meet = (
+                today_meets[0]
+                if today_meets
+                else (upcoming[0] if upcoming else (past[0] if past else None))
             )
 
         _, sign_in_col = st.columns([8.5, 1.5])
