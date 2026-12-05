@@ -389,7 +389,7 @@ def _render_live_scoreboard_fragment(
     repo: SwimRepository,
     meet_id: Optional[int] = None,
 ) -> None:
-    data = repo.get_spectator_meet_snapshot(meet_id=meet_id)
+    data = _build_spectator_snapshot(repo, meet_id=meet_id)
 
     if not data:
         st.info("No active meet found.")
