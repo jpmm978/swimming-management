@@ -327,10 +327,10 @@ def render_meet_center_view(
         tab_setup, tab_entries, tab_live, tab_officials, tab_reports = st.tabs(
             [
                 "1. Meet Setup",
-                "2. Entries, NFHS Check & Seeding",
-                "3. Pool-Deck Timing, Diving & Scoring",
-                "4. Officials Score Audit",
-                "5. Printouts, HY-TEK Export & Sign-Off",
+                "2. Entries/Seeding",
+                "3. Times/Scoring",
+                "4. Officials Score",
+                "5. Reports/Closeout",
             ]
         )
 
