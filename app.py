@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from views.spectator_live import render_spectator_page
+
 from datetime import date
 import hashlib
 import hmac
