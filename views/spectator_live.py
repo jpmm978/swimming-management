@@ -219,6 +219,172 @@ def _format_event_option(ev: dict) -> str:
 
 
 @st.fragment(run_every=15)
+def _format_ms(ms: Optional[int]) -> Optional[str]:
+    if ms is None:
+        return None
+    try:
+        return format_swim_time(ms)
+    except TypeError:
+        return format_swim_time(ms / 1000.0)
+
+
+def _build_spectator_snapshot(repo: SwimRepository, meet_id: Optional[int] = None) -> Optional[dict]:
+    if hasattr(repo, "get_spectator_meet_snapshot"):
+        return repo.get_spectator_meet_snapshot(meet_id=meet_id)
+
+    with repo.session() as session:
+        if meet_id is None:
+            meet = session.scalar(
+                select(Meet).order_by(
+                    case((Meet.meet_date == date.today(), 0), else_=1),
+                    Meet.meet_date.desc(),
+                    Meet.id.desc(),
+                )
+            )
+        else:
+            meet = session.get(Meet, meet_id)
+
+        if meet is None:
+            return None
+
+        score_rows = session.execute(
+            select(
+                Team.id,
+                Team.code,
+                Team.name,
+                func.coalesce(func.sum(OfficialResult.points_awarded), Decimal("0.00")).label("points"),
+            )
+            .join(Entry, Entry.team_id == Team.id)
+            .outerjoin(
+                OfficialResult,
+                (OfficialResult.entry_id == Entry.id) & (OfficialResult.meet_id == meet.id),
+            )
+            .where(Entry.meet_id == meet.id)
+            .group_by(Team.id, Team.code, Team.name)
+            .order_by(func.sum(OfficialResult.points_awarded).desc(), Team.code.asc())
+        ).all()
+
+        team_scores = [
+            {
+                "team_id": r.id,
+                "team_code": r.code,
+                "team_name": r.name,
+                "points": float(r.points or 0),
+            }
+            for r in score_rows
+        ]
+
+        entry_rows = session.execute(
+            select(Entry, Athlete, Team, OfficialResult)
+            .outerjoin(Athlete, Athlete.id == Entry.athlete_id)
+            .join(Team, Team.id == Entry.team_id)
+            .outerjoin(
+                OfficialResult,
+                (OfficialResult.entry_id == Entry.id) & (OfficialResult.meet_id == meet.id),
+            )
+            .where(Entry.meet_id == meet.id)
+            .order_by(Entry.event_code.asc(), Entry.id.asc())
+        ).all()
+
+        events_map: dict[str, dict] = {}
+        for entry, athlete, team, res in entry_rows:
+            ev_code = entry.event_code
+            if ev_code not in events_map:
+                events_map[ev_code] = {
+                    "event_id": ev_code,
+                    "event_number": ev_code,
+                    "event_name": ev_code,
+                    "entries": [],
+                }
+
+            if athlete is None:
+                swimmer_name = f"{team.code} Relay"
+            else:
+                first = athlete.preferred_name or athlete.first_name
+                swimmer_name = f"{first} {athlete.last_name}".strip()
+
+            state = res.state if res else None
+            is_dq = state == ResultState.DISQUALIFIED
+            has_final_mark = is_dq or (
+                res is not None
+                and (
+                    res.final_time_ms is not None
+                    or res.diving_score is not None
+                    or res.state in (ResultState.OFFICIAL, ResultState.EXHIBITION)
+                )
+            )
+
+            if is_dq:
+                formatted_final = "DQ"
+            elif res and res.final_time_ms is not None:
+                formatted_final = _format_ms(res.final_time_ms)
+            elif res and res.diving_score is not None:
+                formatted_final = f"{float(res.diving_score):.2f}"
+            else:
+                formatted_final = None
+
+            badge = ""
+            if res and res.final_time_ms is not None and not is_dq:
+                try:
+                    badge = (
+                        get_miaa_qualifying_badge(
+                            event_code=ev_code,
+                            time_ms=res.final_time_ms,
+                            gender=athlete.gender if athlete else None,
+                            is_relay=bool(entry.is_relay),
+                        )
+                        or ""
+                    )
+                except TypeError:
+                    badge = ""
+
+            events_map[ev_code]["entries"].append(
+                {
+                    "heat": 1,
+                    "lane": getattr(entry, "lane", None),
+                    "swimmer_name": swimmer_name,
+                    "team_code": team.code,
+                    "team_name": team.name,
+                    "seed_time": _format_ms(entry.seed_time_ms) or "NT",
+                    "final_time": formatted_final,
+                    "has_final_mark": has_final_mark,
+                    "place": res.place if res else None,
+                    "points": float(res.points_awarded) if res and res.points_awarded is not None else 0.0,
+                    "miaa_badge": badge,
+                }
+            )
+
+        ordered_events = list(events_map.values())
+        live_assigned = False
+        for ev in ordered_events:
+            entries = ev["entries"]
+            has_entries = len(entries) > 0
+            all_final = has_entries and all(e["has_final_mark"] for e in entries)
+            if all_final:
+                ev["status"] = "COMPLETED"
+            elif has_entries and not live_assigned:
+                ev["status"] = "LIVE"
+                live_assigned = True
+            else:
+                ev["status"] = "UPCOMING"
+
+        live_event_id = next(
+            (ev["event_id"] for ev in ordered_events if ev["status"] == "LIVE"),
+            ordered_events[-1]["event_id"] if ordered_events else None,
+        )
+
+        return {
+            "meet": {
+                "id": meet.id,
+                "name": meet.name,
+                "meet_date": meet.meet_date.isoformat() if meet.meet_date else "",
+                "course": meet.course.value if hasattr(meet.course, "value") else str(meet.course),
+                "lanes": meet.lane_count,
+            },
+            "team_scores": team_scores,
+            "events": ordered_events,
+            "live_event_id": live_event_id,
+        }
 def _render_live_scoreboard_fragment(
     repo: SwimRepository,
     meet_id: Optional[int] = None,
