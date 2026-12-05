@@ -510,18 +510,24 @@ def _render_live_scoreboard_fragment(
                 right_html = f'<span class="seed-time">Seed {row["seed_time"]}</span>'
 
             rows_html.append(
-                f"""
-                <div class="lane-row">
-                    <div class="lane-num">{row['lane'] or '-'}</div>
-                    <div class="lane-info">
-                        <div class="swimmer-name">{row['swimmer_name']}</div>
-                        <div class="team-sub">{row['team_name'] or row['team_code']}</div>
-                    </div>
-                    <div class="lane-result">{right_html}</div>
-                </div>
-                """
+                f'<div class="lane-row">'
+                f'<div class="lane-num">{row["lane"] or "-"}</div>'
+                f'<div class="lane-info">'
+                f'<div class="swimmer-name">{row["swimmer_name"]}</div>'
+                f'<div class="team-sub">{row["team_name"] or row["team_code"]}</div>'
+                f'</div>'
+                f'<div class="lane-result">{right_html}</div>'
+                f'</div>'
             )
 
+        st.markdown(
+            f'<div class="heat-header">'
+            f'<div class="heat-title">{selected_ev["event_name"]}</div>'
+            f'<div class="heat-meta">{status_html}</div>'
+            f'</div>'
+            f'<div class="lane-list">{"".join(rows_html)}</div>',
+            unsafe_allow_html=True,
+        )
         st.markdown(
             f"""
             <div class="heat-header">
