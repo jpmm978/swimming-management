@@ -218,6 +218,67 @@ def _format_event_option(ev: dict) -> str:
         return f"✓ Ev {num}: {name} — Completed"
     return f"🕒 Ev {num}: {name} — Upcoming"
 
+# Standard NFHS / MIAA High School Dual-Meet Order (Girls odd, Boys even)
+NFHS_EVENT_CATALOG: dict[str, tuple[int, str]] = {
+    "G_200_MEDLEY_RELAY": (1, "Girls 200 Medley Relay"),
+    "B_200_MEDLEY_RELAY": (2, "Boys 200 Medley Relay"),
+    "G_200_FREE": (3, "Girls 200 Freestyle"),
+    "B_200_FREE": (4, "Boys 200 Freestyle"),
+    "G_200_IM": (5, "Girls 200 Individual Medley"),
+    "B_200_IM": (6, "Boys 200 Individual Medley"),
+    "G_50_FREE": (7, "Girls 50 Freestyle"),
+    "B_50_FREE": (8, "Boys 50 Freestyle"),
+    "G_1M_DIVING": (9, "Girls 1-Meter Diving"),
+    "B_1M_DIVING": (10, "Boys 1-Meter Diving"),
+    "G_DIVING": (9, "Girls 1-Meter Diving"),
+    "B_DIVING": (10, "Boys 1-Meter Diving"),
+    "G_100_FLY": (11, "Girls 100 Butterfly"),
+    "B_100_FLY": (12, "Boys 100 Butterfly"),
+    "G_100_FREE": (13, "Girls 100 Freestyle"),
+    "B_100_FREE": (14, "Boys 100 Freestyle"),
+    "G_500_FREE": (15, "Girls 500 Freestyle"),
+    "B_500_FREE": (16, "Boys 500 Freestyle"),
+    "G_200_FREE_RELAY": (17, "Girls 200 Freestyle Relay"),
+    "B_200_FREE_RELAY": (18, "Boys 200 Freestyle Relay"),
+    "G_100_BACK": (19, "Girls 100 Backstroke"),
+    "B_100_BACK": (20, "Boys 100 Backstroke"),
+    "G_100_BREAST": (21, "Girls 100 Breaststroke"),
+    "B_100_BREAST": (22, "Boys 100 Breaststroke"),
+    "G_400_FREE_RELAY": (23, "Girls 400 Freestyle Relay"),
+    "B_400_FREE_RELAY": (24, "Boys 400 Freestyle Relay"),
+}
+
+_STROKE_LABELS = {
+    "FREE": "Freestyle",
+    "BACK": "Backstroke",
+    "BREAST": "Breaststroke",
+    "FLY": "Butterfly",
+    "IM": "Individual Medley",
+    "MEDLEY_RELAY": "Medley Relay",
+    "FREE_RELAY": "Freestyle Relay",
+    "DIVING": "1-Meter Diving",
+}
+
+
+def _humanize_event_code(raw_code: str, fallback_index: int) -> tuple[int, str]:
+    """Converts internal codes like 'B_100_FLY' into (12, 'Boys 100 Butterfly')."""
+    key = (raw_code or "").strip().upper()
+    if key in NFHS_EVENT_CATALOG:
+        return NFHS_EVENT_CATALOG[key]
+
+    parts = key.split("_")
+    if len(parts) >= 2 and parts[0] in {"G", "B", "M"}:
+        gender = {"G": "Girls", "B": "Boys", "M": "Mixed"}[parts[0]]
+        rest = "_".join(parts[1:])
+        if rest.isdigit() or (len(parts) >= 3 and parts[1].isdigit()):
+            dist = parts[1]
+            stroke_key = "_".join(parts[2:])
+            stroke_name = _STROKE_LABELS.get(stroke_key, stroke_key.replace("_", " ").title())
+            return (100 + fallback_index, f"{gender} {dist} {stroke_name}".strip())
+        stroke_name = _STROKE_LABELS.get(rest, rest.replace("_", " ").title())
+        return (100 + fallback_index, f"{gender} {stroke_name}".strip())
+
+    return (100 + fallback_index, raw_code.replace("_", " ").title())
 
 def _build_spectator_snapshot(repo: SwimRepository, meet_id: Optional[int] = None) -> Optional[dict]:
     if hasattr(repo, "get_spectator_meet_snapshot"):
