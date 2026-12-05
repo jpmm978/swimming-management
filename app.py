@@ -729,6 +729,12 @@ def main() -> None:
     apply_theme()
 
     repo = get_repository()
+    qp_view = str(st.query_params.get("view", "")).strip().lower()
+    if qp_view == "parents":
+        qp_meet = str(st.query_params.get("meet") or st.query_params.get("meet_id") or "").strip()
+        meet_id = int(qp_meet) if qp_meet.isdigit() else None
+        render_spectator_page(repo=repo, meet_id=meet_id)
+        st.stop()
     outbox = get_deck_outbox()
     ctx = load_context_options(repo)
 
