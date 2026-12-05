@@ -3,7 +3,7 @@ from datetime import date
 from decimal import Decimal
 from sqlalchemy import case, func, select
 from db.schema import Athlete, Entry, Meet, OfficialResult, ResultState, Team
-from core_logic.time_utils import format_swim_time, get_miaa_qualifying_badge
+from core_logic.time_utils import format_ms_to_time, get_miaa_qualifying_badge
 from typing import Optional
 import streamlit as st
 
