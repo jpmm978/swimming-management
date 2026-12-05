@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+from typing import Optional
+import streamlit as st
+
+from db.repository import SwimRepository, build_engine, create_session_factory
+
+
+@st.cache_resource
+def _get_default_repository() -> SwimRepository:
+    """Fallback repository if `app.py` does not pass its cached `repo` instance."""
+    engine = build_engine()
+    return SwimRepository(create_session_factory(engine))
+
+
+def _inject_mobile_scoreboard_css() -> None:
+    st.markdown(
+        """
+        <style>
+        /* Maximize mobile viewport width & hide Streamlit chrome */
+        .block-container {
+            padding-top: 0.75rem !important;
+            padding-bottom: 2rem !important;
+            padding-left: 0.75rem !important;
+            padding-right: 0.75rem !important;
+            max-width: 640px !important;
+        }
+        #MainMenu, footer, header[data-testid="stHeader"] {
+            visibility: hidden;
+            height: 0;
+        }
+
+        /* Pulsing red LIVE indicator */
+        @keyframes pulse-live {
+            0%   { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.75); }
+            70%  { transform: scale(1.05); box-shadow: 0 0 0 7px rgba(239, 68, 68, 0); }
+            100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+        }
+        .live-dot {
+            display: inline-block;
+            width: 9px;
+            height: 9px;
+            border-radius: 50%;
+            background-color: #ef4444;
+            margin-right: 6px;
+            animation: pulse-live 1.6s infinite;
+            vertical-align: middle;
+        }
+
+        /* Team Score Banner */
+        .score-banner {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background: #111827;
+            border: 1px solid #374151;
+            border-radius: 10px;
+            padding: 10px 14px;
+            margin-bottom: 10px;
+            color: #f9fafb;
+        }
+        .score-team {
+            text-align: center;
+            flex: 1;
+        }
+        .score-code {
+            font-size: 0.78rem;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            color: #9ca3af;
+            text-transform: uppercase;
+        }
+        .score-val {
+            font-size: 1.45rem;
+            font-weight: 800;
+            font-variant-numeric: tabular-nums;
+            line-height: 1.15;
+        }
+        .score-divider {
+            font-size: 0.75rem;
+            color: #6b7280;
+            padding: 0 8px;
+            font-weight: 600;
+        }
+
+        /* Swimcloud-style Heat Header */
+        .heat-header {
+            background: #1f2937;
+            border: 1px solid #374151;
+            border-bottom: none;
+            border-radius: 12px 12px 0 0;
+            padding: 12px 14px;
+            color: #f9fafb;
+        }
+        .heat-title {
+            font-size: 1.12rem;
+            font-weight: 700;
+            margin: 0 0 4px 0;
+            color: #ffffff;
+        }
+        .heat-meta {
+            font-size: 0.84rem;
+            color: #d1d5db;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+
+        /* Status Pills */
+        .pill-live {
+            color: #fca5a5;
+            font-weight: 700;
+        }
+        .pill-completed {
+            color: #6ee7b7;
+            font-weight: 700;
+        }
+        .pill-upcoming {
+            color: #93c5fd;
+            font-weight: 700;
+        }
+
+        /* Lane Rows */
+        .lane-list {
+            border: 1px solid #374151;
+            border-radius: 0 0 12px 12px;
+            overflow: hidden;
+            margin-bottom: 14px;
+        }
+        .lane-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: #262930;
+            border-bottom: 1px solid #374151;
+            padding: 10px 14px;
+            color: #f3f4f6;
+        }
+        .lane-row:last-child {
+            border-bottom: none;
+        }
+        .lane-num {
+            width: 26px;
+            font-size: 0.95rem;
+            font-weight: 700;
+            color: #9ca3af;
+            flex-shrink: 0;
+        }
+        .lane-info {
+            flex: 1;
+            min-width: 0;
+            padding-right: 8px;
+        }
+        .swimmer-name {
+            font-size: 0.96rem;
+            font-weight: 600;
+            color: #ffffff;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .team-sub {
+            font-size: 0.78rem;
+            color: #9ca3af;
+        }
+        .lane-result {
+            text-align: right;
+            flex-shrink: 0;
+            font-variant-numeric: tabular-nums;
+        }
+        .final-time {
+            font-size: 1.02rem;
+            font-weight: 700;
+            color: #ffffff;
+        }
+        .seed-time {
+            font-size: 0.85rem;
+            color: #9ca3af;
+        }
+        .place-tag {
+            display: inline-block;
+            font-size: 0.72rem;
+            font-weight: 700;
+            background: #374151;
+            color: #e5e7eb;
+            padding: 1px 6px;
+            border-radius: 4px;
+            margin-right: 5px;
+        }
+        .cut-badge {
+            display: inline-block;
+            font-size: 0.68rem;
+            font-weight: 800;
+            background: #065f46;
+            color: #a7f3d0;
+            padding: 1px 5px;
+            border-radius: 4px;
+            margin-left: 5px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _format_event_option(ev: dict) -> str:
+    num = ev["event_number"]
+    name = ev["event_name"]
+    status = ev["status"]
+    if status == "LIVE":
+        return f"🔴 Ev {num}: {name} — LIVE"
+    if status == "COMPLETED":
+        return f"✓ Ev {num}: {name} — Completed"
+    return f"🕒 Ev {num}: {name} — Upcoming"
+
+
+@st.fragment(run_every=15)
+def _render_live_scoreboard_fragment(
+    repo: SwimRepository,
+    meet_id: Optional[int] = None,
+) -> None:
+    data = repo.get_spectator_meet_snapshot(meet_id=meet_id)
+
+    if not data:
+        st.info("No active meet found.")
+        return
+
+    meet = data["meet"]
+    scores = data["team_scores"]
+    events = data["events"]
+    live_event_id = data["live_event_id"]
+
+    # Header & Team Scoreboard
+    st.markdown(
+        f"<div style='font-size:0.8rem;color:#9ca3af;font-weight:600;margin-bottom:4px;'>"
+        f"{meet['name']} · {meet['meet_date']} · {meet['course']}</div>",
+        unsafe_allow_html=True,
+    )
+
+    if len(scores) >= 2:
+        t1, t2 = scores[0], scores[1]
+        p1 = int(t1["points"]) if float(t1["points"]).is_integer() else t1["points"]
+        p2 = int(t2["points"]) if float(t2["points"]).is_integer() else t2["points"]
+        st.markdown(
+            f"""
+            <div class="score-banner">
+                <div class="score-team">
+                    <div class="score-code">{t1['team_name']}</div>
+                    <div class="score-val">{p1}</div>
+                </div>
+                <div class="score-divider">SCORE</div>
+                <div class="score-team">
+                    <div class="score-code">{t2['team_name']}</div>
+                    <div class="score-val">{p2}</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    if not events:
+        st.info("Events have not been loaded for this meet yet.")
+        return
+
+    # Track whether user is following the live event or manually browsing another event
+    if "spectator_follow_live" not in st.session_state:
+        st.session_state.spectator_follow_live = True
+    if "spectator_selected_event_id" not in st.session_state or st.session_state.spectator_follow_live:
+        st.session_state.spectator_selected_event_id = live_event_id
+
+    event_ids = [ev["event_id"] for ev in events]
+    events_by_id = {ev["event_id"]: ev for ev in events}
+
+    if st.session_state.spectator_selected_event_id not in events_by_id:
+        st.session_state.spectator_selected_event_id = live_event_id
+
+    def _on_event_change() -> None:
+        chosen = st.session_state.spectator_event_picker
+        st.session_state.spectator_selected_event_id = chosen
+        st.session_state.spectator_follow_live = (chosen == live_event_id)
+
+    st.selectbox(
+        "Select Event",
+        options=event_ids,
+        index=event_ids.index(st.session_state.spectator_selected_event_id),
+        format_func=lambda eid: _format_event_option(events_by_id[eid]),
+        key="spectator_event_picker",
+        on_change=_on_event_change,
+        label_visibility="collapsed",
+    )
+
+    # Show quick "Jump to Live" button whenever browsing a completed/upcoming event
+    if not st.session_state.spectator_follow_live and live_event_id is not None:
+        if st.button("🔴 Jump to Live Event in Pool", use_container_width=True):
+            st.session_state.spectator_follow_live = True
+            st.session_state.spectator_selected_event_id = live_event_id
+            st.rerun()
+
+    selected_ev = events_by_id[st.session_state.spectator_selected_event_id]
+    entries = selected_ev["entries"]
+
+    if not entries:
+        st.info(f"No heat sheet seeded yet for Event {selected_ev['event_number']}: {selected_ev['event_name']}.")
+        return
+
+    # Group entries by heat
+    heats: dict[int, list[dict]] = {}
+    for entry in entries:
+        heats.setdefault(entry["heat"], []).append(entry)
+
+    total_heats = len(heats)
+    status = selected_ev["status"]
+
+    # Determine which heat is actively in the water if multiple heats exist
+    active_heat_num = None
+    if status == "LIVE":
+        for h_num in sorted(heats.keys()):
+            if any(row["final_time"] is None for row in heats[h_num]):
+                active_heat_num = h_num
+                break
+
+    for h_num in sorted(heats.keys()):
+        if status == "LIVE" and (active_heat_num is None or h_num == active_heat_num):
+            status_html = (
+                f'<span class="pill-live"><span class="live-dot"></span>Live · '
+                f'Event {selected_ev["event_number"]} · Heat {h_num} of {total_heats}</span>'
+            )
+        elif status == "COMPLETED" or (status == "LIVE" and active_heat_num and h_num < active_heat_num):
+            status_html = (
+                f'<span class="pill-completed">✓ Completed · '
+                f'Event {selected_ev["event_number"]} · Heat {h_num} of {total_heats}</span>'
+            )
+        else:
+            status_html = (
+                f'<span class="pill-upcoming">🕒 Upcoming · '
+                f'Event {selected_ev["event_number"]} · Heat {h_num} of {total_heats}</span>'
+            )
+
+        rows_html = []
+        for row in heats[h_num]:
+            if row["final_time"]:
+                place_html = f'<span class="place-tag">{row["place"]}</span>' if row["place"] else ""
+                badge_html = f'<span class="cut-badge">{row["miaa_badge"]}</span>' if row["miaa_badge"] else ""
+                right_html = f'{place_html}<span class="final-time">{row["final_time"]}</span>{badge_html}'
+            else:
+                right_html = f'<span class="seed-time">Seed {row["seed_time"]}</span>'
+
+            rows_html.append(
+                f"""
+                <div class="lane-row">
+                    <div class="lane-num">{row['lane'] or '-'}</div>
+                    <div class="lane-info">
+                        <div class="swimmer-name">{row['swimmer_name']}</div>
+                        <div class="team-sub">{row['team_name'] or row['team_code']}</div>
+                    </div>
+                    <div class="lane-result">{right_html}</div>
+                </div>
+                """
+            )
+
+        st.markdown(
+            f"""
+            <div class="heat-header">
+                <div class="heat-title">{selected_ev['event_name']}</div>
+                <div class="heat-meta">{status_html}</div>
+            </div>
+            <div class="lane-list">
+                {''.join(rows_html)}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+def render_spectator_page(repo: Optional[SwimRepository] = None) -> None:
+    _inject_mobile_scoreboard_css()
+    active_repo = repo or _get_default_repository()
+    meet_param = st.query_params.get("meet_id")
+    meet_id = int(meet_param) if meet_param and str(meet_param).isdigit() else None
+    _render_live_scoreboard_fragment(repo=active_repo, meet_id=meet_id)
