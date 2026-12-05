@@ -1,13 +1,15 @@
 from __future__ import annotations
+
 from datetime import date
 from decimal import Decimal
-from sqlalchemy import case, func, select
-from db.schema import Athlete, Entry, Meet, OfficialResult, ResultState, Team
-from core_logic.time_utils import format_ms_to_time, get_miaa_qualifying_badge
 from typing import Optional
+
+from sqlalchemy import case, func, select
 import streamlit as st
 
+from core_logic.time_utils import format_ms_to_time, get_miaa_qualifying_badge
 from db.repository import SwimRepository, build_engine, create_session_factory
+from db.schema import Athlete, Entry, Meet, OfficialResult, ResultState, Team
 
 
 @st.cache_resource
@@ -191,15 +193,14 @@ def _inject_mobile_scoreboard_css() -> None:
             border-radius: 4px;
             margin-right: 5px;
         }
-        .cut-badge {
+        .sc-badge {
             display: inline-block;
             font-size: 0.68rem;
             font-weight: 800;
-            background: #065f46;
-            color: #a7f3d0;
-            padding: 1px 5px;
+            padding: 1px 6px;
             border-radius: 4px;
-            margin-left: 5px;
+            margin-left: 6px;
+            vertical-align: middle;
         }
         </style>
         """,
@@ -216,16 +217,6 @@ def _format_event_option(ev: dict) -> str:
     if status == "COMPLETED":
         return f"✓ Ev {num}: {name} — Completed"
     return f"🕒 Ev {num}: {name} — Upcoming"
-
-
-@st.fragment(run_every=15)
-def _format_ms(ms: Optional[int]) -> Optional[str]:
-    if ms is None:
-        return None
-    try:
-        return format_swim_time(ms)
-    except TypeError:
-        return format_swim_time(ms / 1000.0)
 
 
 def _build_spectator_snapshot(repo: SwimRepository, meet_id: Optional[int] = None) -> Optional[dict]:
@@ -286,7 +277,9 @@ def _build_spectator_snapshot(repo: SwimRepository, meet_id: Optional[int] = Non
             .order_by(Entry.event_code.asc(), Entry.id.asc())
         ).all()
 
+        cuts_cache: dict[str, dict[str, Optional[int]]] = {}
         events_map: dict[str, dict] = {}
+
         for entry, athlete, team, res in entry_rows:
             ev_code = entry.event_code
             if ev_code not in events_map:
@@ -296,6 +289,10 @@ def _build_spectator_snapshot(repo: SwimRepository, meet_id: Optional[int] = Non
                     "event_name": ev_code,
                     "entries": [],
                 }
+                if hasattr(repo, "get_event_miaa_cuts"):
+                    cuts_cache[ev_code] = repo.get_event_miaa_cuts(ev_code)
+                else:
+                    cuts_cache[ev_code] = {}
 
             if athlete is None:
                 swimmer_name = f"{team.code} Relay"
@@ -305,6 +302,8 @@ def _build_spectator_snapshot(repo: SwimRepository, meet_id: Optional[int] = Non
 
             state = res.state if res else None
             is_dq = state == ResultState.DISQUALIFIED
+            is_exhibition = bool(getattr(entry, "is_exhibition", False)) or (state == ResultState.EXHIBITION)
+
             has_final_mark = is_dq or (
                 res is not None
                 and (
@@ -317,26 +316,18 @@ def _build_spectator_snapshot(repo: SwimRepository, meet_id: Optional[int] = Non
             if is_dq:
                 formatted_final = "DQ"
             elif res and res.final_time_ms is not None:
-                formatted_final = _format_ms(res.final_time_ms)
+                formatted_final = format_ms_to_time(res.final_time_ms)
             elif res and res.diving_score is not None:
                 formatted_final = f"{float(res.diving_score):.2f}"
             else:
                 formatted_final = None
 
-            badge = ""
-            if res and res.final_time_ms is not None and not is_dq:
-                try:
-                    badge = (
-                        get_miaa_qualifying_badge(
-                            event_code=ev_code,
-                            time_ms=res.final_time_ms,
-                            gender=athlete.gender if athlete else None,
-                            is_relay=bool(entry.is_relay),
-                        )
-                        or ""
-                    )
-                except TypeError:
-                    badge = ""
+            badge_html = get_miaa_qualifying_badge(
+                final_ms=res.final_time_ms if res else None,
+                is_dq=is_dq,
+                is_exhibition=is_exhibition,
+                cuts=cuts_cache.get(ev_code),
+            )
 
             events_map[ev_code]["entries"].append(
                 {
@@ -345,12 +336,12 @@ def _build_spectator_snapshot(repo: SwimRepository, meet_id: Optional[int] = Non
                     "swimmer_name": swimmer_name,
                     "team_code": team.code,
                     "team_name": team.name,
-                    "seed_time": _format_ms(entry.seed_time_ms) or "NT",
+                    "seed_time": format_ms_to_time(entry.seed_time_ms) if entry.seed_time_ms is not None else "NT",
                     "final_time": formatted_final,
                     "has_final_mark": has_final_mark,
                     "place": res.place if res else None,
                     "points": float(res.points_awarded) if res and res.points_awarded is not None else 0.0,
-                    "miaa_badge": badge,
+                    "miaa_badge": badge_html,
                 }
             )
 
@@ -385,6 +376,9 @@ def _build_spectator_snapshot(repo: SwimRepository, meet_id: Optional[int] = Non
             "events": ordered_events,
             "live_event_id": live_event_id,
         }
+
+
+@st.fragment(run_every=15)
 def _render_live_scoreboard_fragment(
     repo: SwimRepository,
     meet_id: Optional[int] = None,
@@ -510,7 +504,7 @@ def _render_live_scoreboard_fragment(
         for row in heats[h_num]:
             if row["final_time"]:
                 place_html = f'<span class="place-tag">{row["place"]}</span>' if row["place"] else ""
-                badge_html = f'<span class="cut-badge">{row["miaa_badge"]}</span>' if row["miaa_badge"] else ""
+                badge_html = row.get("miaa_badge") or ""
                 right_html = f'{place_html}<span class="final-time">{row["final_time"]}</span>{badge_html}'
             else:
                 right_html = f'<span class="seed-time">Seed {row["seed_time"]}</span>'
