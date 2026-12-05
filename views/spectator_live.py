@@ -372,9 +372,13 @@ def _render_live_scoreboard_fragment(
         )
 
 
-def render_spectator_page(repo: Optional[SwimRepository] = None) -> None:
+def render_spectator_page(
+    repo: Optional[SwimRepository] = None,
+    meet_id: Optional[int] = None,
+) -> None:
     _inject_mobile_scoreboard_css()
     active_repo = repo or _get_default_repository()
-    meet_param = st.query_params.get("meet_id")
-    meet_id = int(meet_param) if meet_param and str(meet_param).isdigit() else None
+    if meet_id is None:
+        meet_param = st.query_params.get("meet") or st.query_params.get("meet_id")
+        meet_id = int(meet_param) if meet_param and str(meet_param).isdigit() else None
     _render_live_scoreboard_fragment(repo=active_repo, meet_id=meet_id)
