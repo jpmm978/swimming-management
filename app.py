@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from views.spectator_live import render_spectator_page
-
 from datetime import date
 import hashlib
 import hmac
@@ -40,6 +38,7 @@ from views.live_center import render_live_center_view
 from views.meet_center import render_meet_center_view
 from views.officials_center import render_officials_center_view
 from views.performance_center import render_performance_center_view
+from views.spectator_live import render_spectator_page
 from views.team_center import render_team_center_view
 
 NAV_CENTERS: list[tuple[str, str]] = [
@@ -735,6 +734,7 @@ def main() -> None:
         meet_id = int(qp_meet) if qp_meet.isdigit() else None
         render_spectator_page(repo=repo, meet_id=meet_id)
         st.stop()
+
     outbox = get_deck_outbox()
     ctx = load_context_options(repo)
 
@@ -746,18 +746,8 @@ def main() -> None:
     user_role_map: dict[int, list[RoleCode]] = ctx["user_role_map"]
     user_assignments_map: dict[int, list[RoleAssignment]] = ctx["user_assignments_map"]
 
-    # Handle direct spectator query param (?view=spectator or ?view=parents)
-    qp_view = str(st.query_params.get("view", "")).strip().lower()
-    is_spectator_url = qp_view in {"spectator", "parents", "live"}
-    if is_spectator_url:
-        st.session_state["authenticated_user_id"] = None
-        st.session_state["active_center"] = "Live Center"
-        qp_meet = str(st.query_params.get("meet", "")).strip()
-        if qp_meet.isdigit():
-            st.session_state["selected_meet_id"] = int(qp_meet)
-
     if "active_center" not in st.session_state:
-        st.session_state["active_center"] = "Live Center" if is_spectator_url else "Dashboard"
+        st.session_state["active_center"] = "Dashboard"
 
     # Authentication state (never defaults to an admin account automatically)
     auth_uid = st.session_state.get("authenticated_user_id")
@@ -776,25 +766,24 @@ def main() -> None:
                 st.rerun()
         else:
             st.info("Viewing as **Guest Spectator** (Read-Only)")
-            if not is_spectator_url:
-                with st.expander("Staff / Coach / Parent Sign In", expanded=True):
-                    with st.form("sidebar_login_form"):
-                        login_email = st.text_input("Email", placeholder="you@school.org")
-                        login_pw = st.text_input("Password", type="password")
-                        if st.form_submit_button("Sign In", type="primary", width="stretch"):
-                            cleaned_login_email = login_email.strip().lower()
-                            matched_u = next(
-                                (u for u in users if u.email.strip().lower() == cleaned_login_email),
-                                None,
-                            )
-                            if matched_u is not None and _verify_password(
-                                login_pw, getattr(matched_u, "password_hash", None)
-                            ):
-                                st.session_state["authenticated_user_id"] = matched_u.id
-                                st.session_state["active_center"] = "Dashboard"
-                                st.rerun()
-                            else:
-                                st.error("Invalid email or password.")
+            with st.expander("Staff / Coach / Parent Sign In", expanded=True):
+                with st.form("sidebar_login_form"):
+                    login_email = st.text_input("Email", placeholder="you@school.org")
+                    login_pw = st.text_input("Password", type="password")
+                    if st.form_submit_button("Sign In", type="primary", width="stretch"):
+                        cleaned_login_email = login_email.strip().lower()
+                        matched_u = next(
+                            (u for u in users if u.email.strip().lower() == cleaned_login_email),
+                            None,
+                        )
+                        if matched_u is not None and _verify_password(
+                            login_pw, getattr(matched_u, "password_hash", None)
+                        ):
+                            st.session_state["authenticated_user_id"] = matched_u.id
+                            st.session_state["active_center"] = "Dashboard"
+                            st.rerun()
+                        else:
+                            st.error("Invalid email or password.")
 
     c_org, c_team, c_season, c_meet = st.columns([1.4, 1.3, 1.0, 1.5])
 
@@ -979,7 +968,7 @@ def main() -> None:
     elif current_center == "Coach Center":
         render_coach_center_view(
             repo,
-            active_user=active_user,
+            active_user=writer_user_for_views,
             selected_org=selected_org,
             selected_team=selected_team,
             selected_season=selected_season,
