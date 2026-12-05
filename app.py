@@ -754,6 +754,48 @@ def main() -> None:
     active_user = next((u for u in users if u.id == auth_uid), None)
     if auth_uid is not None and active_user is None:
         st.session_state["authenticated_user_id"] = None
+        active_user = None
+
+    wants_login = str(st.query_params.get("login", "")).strip().lower() in {"1", "true", "yes"}
+
+    # Default unauthenticated visitors straight to the Facility Scoreboard / Lobby Display
+    if active_user is None and not wants_login:
+        st.markdown(
+            """
+            <style>
+                section[data-testid="stSidebar"] { display: none !important; }
+                button[data-testid="collapsedControl"] { display: none !important; }
+                .main .block-container {
+                    padding-top: 0.75rem !important;
+                    max-width: 1280px;
+                }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        qp_meet = str(st.query_params.get("meet") or st.query_params.get("meet_id") or "").strip()
+        if qp_meet.isdigit():
+            lobby_meet = next((m for m in meets if m.id == int(qp_meet)), None)
+        else:
+            lobby_meet = next((m for m in meets if m.meet_date == date.today()), None) or (
+                meets[0] if meets else None
+            )
+
+        _, sign_in_col = st.columns([8.5, 1.5])
+        with sign_in_col:
+            if st.button("Staff Sign In", key="lobby_staff_signin_btn", width="stretch"):
+                st.query_params["login"] = "1"
+                st.rerun()
+
+        render_live_center_view(
+            repo,
+            active_user=None,
+            active_roles=set(),
+            selected_meet=lobby_meet,
+            kiosk_mode=True,
+        )
+        st.stop()
 
     with st.sidebar:
         st.markdown("### SWIM MANAGEMENT")
@@ -781,6 +823,7 @@ def main() -> None:
                         ):
                             st.session_state["authenticated_user_id"] = matched_u.id
                             st.session_state["active_center"] = "Dashboard"
+                            st.query_params.pop("login", None)
                             st.rerun()
                         else:
                             st.error("Invalid email or password.")
